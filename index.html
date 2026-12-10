@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <!-- R12: Startup shows neutral auth status until a real failure; no Firebase data or permissions changed. -->
 <title>SHARI'AH ADVISORY BOARD</title>
-<meta name="sab-build" content="R65 controlled recovery">
+<meta name="sab-build" content="R66 client recovery">
 <meta name="sab-build" content="R64-trusted-cache-recovery">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='50' font-size='48'%3E%F0%9F%93%8B%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -590,7 +590,7 @@ const sabP1MarkerKey='sab_p1_trusted_session';
 let sabP1Context=null, sabP1PurgeFlight=null, sabP1WriteQueue=Promise.resolve();
 function sabP1HistoryKey(k){return /^sab_p1_history_\d{1,16}$/.test(k);}
 function sabP1MetadataKey(k){return /^sab_p1_(?:auto|full|history)_\d{1,16}$/.test(k);}
-function sabR53SafeKey(k){return k==='sab_r65_recovery_at'||k===sabR53LedgerKey||k===sabP1EpochKey||k===sabP1PendingKey||sabP1MetadataKey(k)||/^(sab_reads_\d{4}-\d{2}-\d{2}|sab_r31_quota_until|sr_la|sr_ll)$/.test(k);}
+function sabR53SafeKey(k){return k==='sab_r66_client_recovery_at'||k==='sab_r65_recovery_at'||k===sabR53LedgerKey||k===sabP1EpochKey||k===sabP1PendingKey||sabP1MetadataKey(k)||/^(sab_reads_\d{4}-\d{2}-\d{2}|sab_r31_quota_until|sr_la|sr_ll)$/.test(k);}
 function sabR53SafeValue(k,v){
   if(sabP1HistoryKey(k)){
     try{
@@ -1912,6 +1912,7 @@ function _cleanC(o){
         </div>
       </div>
       <div class="case-actions">
+        <button class="btn bout" type="button" id="sabR66ClientRecoverBtn" hidden onclick="sabR66RecoverClients(this)">Recover Client Directory</button>
         <button class="btn bpri" onclick="saveCase()">💾 Save Case</button>
         <button class="btn bout" onclick="resetF._manual=true;resetF()">✕ Reset</button>
       </div>
@@ -4345,7 +4346,38 @@ var SAB_R33_READ_BUDGET=18000;
 const SAB_R65_RECOVERY_KEY='sab_r65_recovery_at', SAB_R65_EXTRA=5000;
 function sabR65RecoveryAt(){return Number(sabSessionStore.getItem(SAB_R65_RECOVERY_KEY)||0);}
 function sabR65RecoveryUsed(){const t=sabR65RecoveryAt();return t>0&&Date.now()-t<86400000;}
-function sabR65Limit(){return SAB_R33_READ_BUDGET+(sabP1Active()&&sabR65RecoveryUsed()?SAB_R65_EXTRA:0);}
+// R66: bounded additional client recovery; retain all previous reservations.
+const SAB_R66_CLIENT_EXTRA=3000, SAB_R66_CLIENT_KEY='sab_r66_client_recovery_at';
+function sabR66ClientRecoveryUsed(){const t=Number(sabSessionStore.getItem(SAB_R66_CLIENT_KEY)||0);return t>0&&Date.now()-t<86400000;}
+function sabR65Limit(){return SAB_R33_READ_BUDGET+(sabP1Active()?((sabR65RecoveryUsed()?SAB_R65_EXTRA:0)+(sabR66ClientRecoveryUsed()?SAB_R66_CLIENT_EXTRA:0)):0);}
+async function sabR66RecoverClients(btn){
+ if(!sabR41Authenticated()||!isSuperAdmin()||window._savingCase)return;
+ btn.disabled=true;try{
+   if(!sabP1Active()&&!await sabR64EnableTrusted())return;
+   if(!await window.loadClients(true))throw Error(_clientLoadState?.error||'Client directory not verified');
+   sabR25SaveNotice('Client directory verified. Click Save Case. Draft retained.',false);
+ }catch(e){sabR25SaveNotice(String(e.message||e),true);}finally{btn.disabled=false;}
+}
+setInterval(()=>{const b=document.getElementById('sabR66ClientRecoverBtn');if(b){b.hidden=!(sabR41Authenticated()&&isSuperAdmin()&&((sabR33ReadStatus().remaining||0)<sabR66ClientNeed(_clients.length)||/local read budget/i.test(_clientLoadState?.error||'')));}},1000);
+function sabR66ClientNeed(known){return Math.max(1200,Math.ceil(Math.max(0,Number(known)||0)*1.1)+2);}
+async function sabR66ClientPreflight(known,interactive){
+ const need=sabR66ClientNeed(known), st=sabR33ReadStatus();
+ if(sabR31QuotaBlocked())throw sabR62QuotaPauseError();
+ if(st.remaining>=need)return true;
+ const ctx=sabP1Context;
+ const fail=()=>Object.assign(Error('Client directory needs about '+need+' local reads; '+(sabR33ReadStatus().remaining||0)+' remain. No directory query sent. Keep draft open. Use Recover Client Directory if available.'),{code:'local-read-budget'});
+ if(!interactive||!sabP1Active(ctx)||sabR66ClientRecoveryUsed()||!Number.isFinite(st.remaining)||sabR65Limit()+SAB_R66_CLIENT_EXTRA-st.estimatedReservedOrDownloaded<need)throw fail();
+ if(!confirm('Client verification needs a complete directory. Check Firebase Console current quota first. Approve up to 3,000 additional LOCAL reads for this trusted Super Admin browser, once per rolling 24 hours? Existing usage is not reset. Case and duplicate checks remain active.'))throw fail();
+ await sabR34Locked(()=>{
+   if(!sabP1Active(ctx)||sabR31QuotaBlocked())throw sabR41AuthError();
+   const now=sabR33ReadStatus();
+   if(now.remaining>=need)return;
+   if(sabR66ClientRecoveryUsed()||!Number.isFinite(now.estimatedReservedOrDownloaded)||sabR65Limit()+SAB_R66_CLIENT_EXTRA-now.estimatedReservedOrDownloaded<need)throw fail();
+   sabSessionStore.setItem(SAB_R66_CLIENT_KEY,String(Date.now()));
+ },true);
+ if(!sabP1Active(ctx)||sabR33ReadStatus().remaining<need)throw fail();
+ return true;
+}
 async function sabR65Recover(){
   if(!sabR41Authenticated()||!isSuperAdmin()||!sabP1Supported()||!sabMissingCaseSnapshot()||sabR31QuotaBlocked()||_fullLoadInFlight||_slRunning||window._savingCase)throw Error('Recovery unavailable for this session.');
   if(sabR65RecoveryUsed())throw Error('Recovery already approved within the last 24 hours.');
@@ -8740,7 +8772,16 @@ function sabR25SaveNotice(message,isError){
   var label=document.createElement('strong');label.textContent=isError?'⚠️ Save interrupted — ':'ℹ️ Save Status — ';
   box.appendChild(label);
   box.appendChild(document.createTextNode(message));
-
+  if(isError&&/client directory|local.read.budget/i.test(String(message))&&sabR41Authenticated()&&isSuperAdmin()){
+    const b=document.createElement('button');b.type='button';b.className='btn bpri bsm';b.style.marginLeft='10px';b.textContent='Recover Client Directory';
+    b.onclick=async()=>{b.disabled=true;try{
+      if(window._savingCase)throw Error('Save still running; retry after it finishes.');
+      if(!sabP1Active()&&!await sabR64EnableTrusted())return;
+      if(!await window.loadClients(true))throw Error(_clientLoadState?.error||'Client directory not verified.');
+      sabR25SaveNotice('Client directory verified. Your form is retained. Click Save Case again.',false);
+    }catch(e){toast(String(e.message||e));}finally{b.disabled=false;}};
+    box.appendChild(b);
+  }
 }
 function sabR25SaveDraftNow(){
   try{
@@ -19571,7 +19612,10 @@ function visibleRender(){if(_currentPg==='clients')renderClients();}
 // the real server directory. Refresh never creates, updates, or deletes a client.
 async function directory({manual=false,forWrite=false,existingOnly=false}={}){
  const s=session(),state=sabR32ClientState();must(state,'Client directory not available.');loadMeta(state);
- if(state.pending){await state.promise;ensureSession(s);return directory({manual:false,forWrite,existingOnly});}
+ if(state.pending){
+  try{await state.promise;}catch(e){if(!(manual||forWrite)||e?.code!=='local-read-budget')throw e;ensureSession(s);return directory({manual,forWrite,existingOnly});}
+  ensureSession(s);return directory({manual:false,forWrite,existingOnly});
+ }
  const now=Date.now();
  if(!forWrite&&!manual&&state.verified&&state.r38Guard&&now-(state.r38Checked||0)<60000)return {s,state,guard:state.r38Guard};
  if(sabR31QuotaBlocked())throw Error('Firebase read cooldown active. Existing records retained.');
@@ -19591,7 +19635,9 @@ async function directory({manual=false,forWrite=false,existingOnly=false}={}){
   const verifiedExistingCache=existingOnly&&forWrite&&sameVersion&&!!guard.directory&&cacheState.hasCache&&cacheState.r38FullAt&&age<=6*60*60*1000;
   const full=!cacheState.hasCache||!sameVersion||!cacheState.r38FullAt||(!verifiedExistingCache&&age>(forWrite?30*60*1000:6*60*60*1000))||(manual&&age>5*60*1000);
   if(full){
-   const snap=await sabR33Query(db.collection('clients'),Math.max(2501,_clients.length+1001),'Client directory (read only)',Math.max(2,_clients.length+1));
+   await sabR66ClientPreflight(Math.max(_clients.length,candidate?.rows?.length||0),forWrite||manual);
+   ensureSession(s);must(_clientLoadState===state,'Directory scope changed.');
+   const snap=await sabR33Query(db.collection('clients'),Math.max(2501,_clients.length+1001),'Client directory (read only)',sabR66ClientNeed(Math.max(_clients.length,candidate?.rows?.length||0)));
    ensureSession(s);
    const last=await readGuard(s);must(last.directory===guard.directory,'Directory changed during refresh. No writes; retry refresh once.');guard=last;
    _clients=snap.docs.map(d=>({...d.data(),id:d.id})).filter(active).sort((a,b)=>compareName(a.naam,b.naam));
