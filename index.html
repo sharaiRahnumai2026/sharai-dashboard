@@ -7,6 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <!-- R12: Startup shows neutral auth status until a real failure; no Firebase data or permissions changed. -->
 <title>SHARI'AH ADVISORY BOARD</title>
+<meta name="sab-build" content="R64-trusted-cache-recovery">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='50' font-size='48'%3E%F0%9F%93%8B%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1281,7 +1282,8 @@ function _cleanC(o){
   </div>
   <!-- DASHBOARD -->
   <div id="pg-dash" class="pg on">
-    <div id="sabCasesLoadAlert" role="alert" hidden style="margin:2px 0 12px;padding:13px 15px;background:#fff6e8;border:1px solid #e8bb78;border-radius:10px;color:#78431b;font-size:.83rem;line-height:1.65">
+    <div id="sabR64TrustedStatus" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:.73rem;color:#36516d;margin:0 0 8px"></div>
+<div id="sabCasesLoadAlert" role="alert" hidden style="margin:2px 0 12px;padding:13px 15px;background:#fff6e8;border:1px solid #e8bb78;border-radius:10px;color:#78431b;font-size:.83rem;line-height:1.65">
       <strong>Cases are not available yet.</strong>
       <div id="sabCasesLoadDetail"></div>
       <button type="button" class="btn bout bsm" style="margin-top:8px" onclick="sabR13RetryCases()">Retry reading permitted cases</button>
@@ -3657,15 +3659,33 @@ function sabP1JsonSafe(v){
   if(typeof v==='object'&&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null))return Object.values(v).every(sabP1JsonSafe);
   return false;
 }
+// R64: a local serialization failure must not revoke a verified trusted session.
+function sabR64EncodeCase(v){
+  if(v===undefined)return ['u'];
+  if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
+  if(Array.isArray(v))return ['a',v.map(sabR64EncodeCase)];
+  if(v&&typeof v==='object'&&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null))return ['o',Object.entries(v).map(([k,x])=>[k,sabR64EncodeCase(x)])];
+  throw Error('Unsupported case cache value');
+}
+function sabR64DecodeCase(v){
+  if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
+  if(!Array.isArray(v))throw Error('Invalid case cache value');
+  if(v[0]==='u'&&v.length===1)return undefined;
+  if(v[0]==='a'&&v.length===2&&Array.isArray(v[1]))return v[1].map(sabR64DecodeCase);
+  if(v[0]==='o'&&v.length===2&&Array.isArray(v[1])){
+    const seen=new Set();return Object.fromEntries(v[1].map(p=>{if(!Array.isArray(p)||p.length!==2||typeof p[0]!=='string'||seen.has(p[0]))throw Error('Invalid case cache object');seen.add(p[0]);return [p[0],sabR64DecodeCase(p[1])];}));
+  }
+  throw Error('Invalid case cache type');
+}
 function sabP1FullCursor(rows){return _maxUpdatedAt(rows)||(rows.length===0?'1970-01-01T00:00:00.000Z':'');}
 async function sabP1WriteSnapshot(ctx,rows,stamp,cursor){
   if(!sabP1Active(ctx))return false;
   const cursorMs=Date.parse(cursor);
-  if(!Number.isSafeInteger(stamp)||stamp<=0||!Number.isSafeInteger(cursorMs)||cursorMs<0||new Date(cursorMs).toISOString()!==cursor||!sabP1JsonSafe(rows)){
+  if(!Number.isSafeInteger(stamp)||stamp<=0||!Number.isSafeInteger(cursorMs)||cursorMs<0||new Date(cursorMs).toISOString()!==cursor){
     throw Error('Case snapshot has no exact ISO cursor or includes unsupported local data. RAM-only fallback.');
   }
   const iv=crypto.getRandomValues(new Uint8Array(12));
-  const plain=new TextEncoder().encode(JSON.stringify({rows,stamp,cursorMs}));
+  const plain=new TextEncoder().encode(JSON.stringify({codec:2,rows:sabR64EncodeCase(rows),stamp,cursorMs}));
   const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:sabP1AAD(ctx)},ctx.key,plain);
   return sabP1Disk(ctx,'put',{iv,encrypted});
 }
@@ -3674,7 +3694,7 @@ async function sabP1ReadSnapshot(ctx){
   if(!record||!sabP1Active(ctx))return null;
   // Verify live case permission BEFORE decrypting the cached snapshot.
   // One metered, server-only bounded query; no staff ever enters this branch.
-  try{await db.collection('cases').limit(1).get({source:'server'});}
+  try{await sabR64TrustedProbe(ctx,'cases');}
   catch(e){
     if(e&&e.code==='permission-denied')try{await sabP1PurgeOwned();}catch(cleanup){console.warn('Trusted cache cleanup pending:',cleanup);}
     const denied=Object.assign(Error(String(e?.message||'Trusted cache authorization could not be verified')), {code:e?.code||'unavailable',sabP1AuthorizationError:true});
@@ -3685,9 +3705,13 @@ async function sabP1ReadSnapshot(ctx){
   try{
     const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:record.iv,additionalData:sabP1AAD(ctx)},ctx.key,record.encrypted);
     saved=JSON.parse(new TextDecoder().decode(plain));
+    if(saved.codec===2)saved.rows=sabR64DecodeCase(saved.rows);
+    else if(saved.codec!==undefined)throw Error('Unknown case cache version');
     if(!Array.isArray(saved.rows)||!saved.rows.every(c=>c&&typeof c.id==='string')||!Number.isSafeInteger(saved.stamp)||saved.stamp<=0||!Number.isSafeInteger(saved.cursorMs)||saved.cursorMs<0||saved.cursorMs>8640000000000000)throw Error('Invalid trusted snapshot');
   }catch(e){
-    console.warn('Trusted snapshot invalid; not used.',e);await sabP1PurgeOwned();return null;
+    console.warn('Trusted case snapshot invalid; not used.',e);
+    // Delete only the corrupt case record; preserve the verified session and Client record.
+    if(sabP1Active(ctx))await sabP1Disk(ctx,'delete');return null;
   }
   if(!sabP1Active(ctx))return null;
   const cursor=new Date(saved.cursorMs).toISOString();
@@ -3707,11 +3731,13 @@ async function idbSet(key,val,fullSnapshot,nextCursor){
   // Queue in call order; a late encrypt cannot overwrite an earlier queued write out of order.
   const task=sabP1WriteQueue.then(()=>sabP1WriteSnapshot(ctx,rows,stamp,cursor));
   sabP1WriteQueue=task.catch(()=>{});
-  try{await task;}
+  try{await task;window.sabR64CacheWriteError=false;}
   catch(e){
     console.warn('Trusted cache write failed; continuing RAM-only.',e);
-    if(sabP1Active(ctx))try{await sabP1PurgeOwned();}catch(cleanup){console.warn('Trusted cache cleanup pending:',cleanup);}
-    if(typeof toast==='function')toast('Trusted cache unavailable — RAM-only mode');
+    // Keep the last atomic snapshot and its cursor. A subsequent delta can catch up.
+    // Do not wipe the separate Client snapshot or the trusted marker for a local write error.
+    window.sabR64CacheWriteError=true;
+    if(typeof toast==='function')toast('Case cache write failed — current data in RAM; keep this tab open');
   }
   return true; // RAM cache still succeeded; original in-session behavior preserved.
 }
@@ -4110,6 +4136,7 @@ function sabR23TryAutoFull(){
 window.sabR23ManualFullLoad=function(){
   if(!sabR41Authenticated()||!db)return;
   if(_fullLoadInFlight)return _fullLoadInFlight;
+  if(!sabR31QuotaBlocked()&&!sabR64Preflight())return Promise.resolve(0);
   var v2Scoped=!!(cu&&cu.accessModel==='v2'&&!(typeof isSuperAdmin==='function'&&isSuperAdmin()));
   if(!confirm('Reload permitted Cases from Firebase? This may use many reads. Continue only if necessary.'))return;
   const detail=document.getElementById('sabCasesLoadDetail');if(detail)detail.textContent='Checking your permitted cases with Firebase…';
@@ -4129,6 +4156,7 @@ function _startListenerNetwork(){
     return;
   }
   if(sabR31QuotaBlocked()){sabR13ShowCasesFailure({code:'resource-exhausted',message:'Quota cooldown active. No automatic full download sent.'});return;}
+  if(!sabR64Preflight())return;
   if(sabR23TryAutoFull())return fullLoadCases();
   if(!window._ccLoaded)sabR13ShowCasesFailure({code:'local-read-cooldown',message:'No complete local snapshot. Automatic full reload is paused to avoid repeat reads. Use Retry once when needed.'});
 }
@@ -4181,11 +4209,33 @@ function sabR13ShowCasesFailure(err){
   var action=document.getElementById('sabCasesIndexAction');
   if(!action){action=document.createElement('div');action.id='sabCasesIndexAction';alertBox.appendChild(action);}
   action.textContent='';
+  sabR64RenderRecovery(action);
   if(code==='failed-precondition'){
     var m=(_sabCasesReadFailure.message||'').match(/https:\/\/console\.firebase\.google\.com\/[^\s<>"']+/);
     if(m){var link=document.createElement('a');link.href=m[0];link.target='_blank';link.rel='noopener noreferrer';link.textContent='🔧 Create required Firestore index';action.appendChild(link);}
     var note=document.createElement('span');note.textContent='Index banne ke baad Firebase me Enabled status ka intezar karein, phir Retry reading permitted cases dabayein.';action.appendChild(note);
   }
+}
+function sabR64RenderRecovery(host){
+  if(!host||!sabR41Authenticated()||!isSuperAdmin())return;
+  const note=document.createElement('span');note.textContent=sabP1Active()?'Trusted device: ON (encrypted cache).':'Trusted device: OFF — no persistent case snapshot is available in this session.';host.appendChild(note);
+  if(!sabP1Active()&&sabP1Supported()){
+    const b=document.createElement('button');b.type='button';b.className='btn bout bsm';b.textContent='Enable Trusted device';
+    b.onclick=async()=>{b.disabled=true;try{await sabR64EnableTrusted();note.textContent=sabP1Active()?'Trusted device: ON — next successful complete download will be encrypted.':'Trusted device could not be enabled.';if(sabP1Active())b.remove();}catch(e){note.textContent='Trusted device not enabled: '+String(e.message||e.code||'error');}finally{b.disabled=false;}};host.appendChild(b);
+  }
+}
+async function sabR64EnableTrusted(){
+  if(!sabR41Authenticated()||!isSuperAdmin()||!sabP1Supported())throw sabR41AuthError();
+  if(sabP1Active())return true;
+  if(!confirm('Enable encrypted Trusted device cache for this verified Super Admin session? Use only your private computer. Existing trusted cache for this browser will be cleared. No full download will start automatically.'))return false;
+  const profile=cu,scope=_ckBase(),uid=firebase.auth().currentUser.uid;
+  if(_fullLoadInFlight||_slRunning||window._savingCase)throw Error('A case operation is running; finish it before enabling trusted mode.');
+  const ticket=await sabP1FreshReset(true);
+  if(cu!==profile||_ckBase()!==scope||firebase.auth().currentUser?.uid!==uid||!sabR41Authenticated()||!isSuperAdmin())throw sabR41AuthError();
+  if(!await sabP1Bind(profile,false,ticket))throw Error('Trusted authorization could not be bound.');
+  // Only a complete verified in-memory snapshot with its existing cursor is eligible.
+  if(window._ccLoaded&&window._sabVerifiedCaseScope===scope&&Array.isArray(cc)&&sabSessionStore.getItem(_ckSync()))await cacheSave(cc.slice(),false,sabSessionStore.getItem(_ckSync()));
+  return sabP1Active();
 }
 function sabR13ClearCasesFailure(){
   _sabCasesReadFailure=null;
@@ -4305,7 +4355,7 @@ function sabR33Reserve(n,label){
   n=Math.ceil(n);
   // Only metered single-document operations can use this limited reserve.
   // No bulk query, ledger reset, or actual Firebase quota bypass.
-  var essential=n===1&&['Document read','Transaction read','Routine case save','Case number verification'].includes(label);
+  var essential=n===1&&['Document read','Transaction read','Routine case save','Case number verification','Trusted cache authorization'].includes(label);
   var noticeLookup=(label==='Notification active-user page' && n>=1 && n<=25)||(label==='Notification canonical profile' && n===1);
   var userLookup=(label==='Owner directory page'&&n<=25)||(label==='Owner access probe'&&n===1);
   var limit=SAB_R33_READ_BUDGET+(essential?SAB_R43_OPERATIONAL_RESERVE:userLookup?400:noticeLookup?SAB_R44_NOTIFICATION_RESERVE:0);
@@ -4345,6 +4395,14 @@ async function sabR37AccessRead(kind){
 function sabR34Locked(fn,heavy){
   if(navigator.locks&&typeof navigator.locks.request==='function')return navigator.locks.request('sab-firestore-read-ledger-v1',fn);
   return Promise.reject(Object.assign(Error('Cross-tab read lock unavailable. Read stopped; use supported HTTPS Chrome.'),{code:'local-read-budget'}));
+}
+async function sabR64TrustedProbe(ctx,collection){
+  if(!sabP1Active(ctx)||!['cases','clients'].includes(collection))throw sabR41AuthError();
+  const q=db.collection(collection).limit(1);
+  return sabR34Meter(1,'Trusted cache authorization',()=>{
+    if(!sabP1Active(ctx))throw sabR41AuthError();
+    return sabR34RawQueryGet.call(q,{source:'server'});
+  },r=>Math.max(1,r.docs.length),false);
 }
 async function sabR34Meter(n,label,work,settle,heavy){
   const uid=firebase.auth().currentUser?.uid;
@@ -4569,12 +4627,42 @@ function sabShowNoCaseRead(){
   sabR23Notice('Case viewing not assigned','No case read permission is assigned to this account. Add-only access, if granted, remains available. No case query was sent.');
   return Promise.resolve(0);
 }
+// R64: check the estimated complete download before spending the first page.
+// 3,806 observed case records in this installation; 4,000 is a conservative
+// initial planning floor for a full-access Owner, not a server count.
+function sabR64FullNeed(){
+  const history=sabR29ReadHistory();
+  const prior=history.length?Math.max(...history.map(x=>Number(x.size)||0)):0;
+  const known=window._ccLoaded&&window._sabVerifiedCaseScope===_ckBase()&&Array.isArray(cc)?cc.length:0;
+  const owner=typeof isSuperAdmin==='function'&&isSuperAdmin();
+  return Math.max(owner?4000:2,Math.ceil(Math.max(prior,known)*1.05)+1);
+}
+function sabR64BudgetReady(need){
+  const status=sabR33ReadStatus();
+  if(!Number.isFinite(status.remaining))return {ok:false,need,remaining:0,next:null};
+  if(status.remaining>=need)return {ok:true,need,remaining:status.remaining,next:null};
+  let used=status.estimatedReservedOrDownloaded,next=null;
+  for(const r of status.operations.slice().sort((a,b)=>a.at-b.at)){
+    used-=r.n;if(SAB_R33_READ_BUDGET-used>=need){next=r.at+86400000+1000;break;}
+  }
+  return {ok:false,need,remaining:status.remaining,next};
+}
+function sabR64BudgetMessage(b){return 'Local bulk budget: '+b.remaining+' remaining; about '+b.need+' required for a complete download. No case query sent. '+(b.next?'Estimated local availability: '+new Date(b.next).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST (if no other reads occur).':'Wait for the local rolling budget to recover.')+' Firebase project quota is separate.';}
+function sabR64Preflight(){
+  const b=sabR64BudgetReady(sabR64FullNeed());
+  if(b.ok)return true;
+  const msg=sabR64BudgetMessage(b);
+  if(sabMissingCaseSnapshot())sabR13ShowCasesFailure({code:'local-read-budget',message:msg});
+  sabR23Notice('Local read budget — download paused',msg);
+  return false;
+}
 function fullLoadCases(manual){
   if(!sabR41Authenticated())return Promise.resolve(0);
   if(window.sabV2NoCaseRead&&window.sabV2NoCaseRead())return sabShowNoCaseRead();
   if(_fullLoadInFlight) return _fullLoadInFlight;   // pehle se chal rahi hai
   if(!cu||!db)return Promise.resolve(0);
   var requestUser=cu, requestScope=_ckBase();
+  if(!sabR31QuotaBlocked()&&!sabR64Preflight())return Promise.resolve(0);
   if(sabR31QuotaBlocked()||sabR31FullCooldown(requestScope,manual)){
     var err={code:sabR31QuotaBlocked()?'resource-exhausted':'local-read-cooldown',message:sabR31QuotaBlocked()?'Quota cooldown active. Retry after the quota cooldown; no new case query was sent.':'Local read cooldown: '+(manual===true?'30 seconds':'five minutes')+' between attempts. No new Firebase query was sent.'};
     if((!window._ccLoaded||!Array.isArray(cc)||!cc.length)&&(!_sabCasesReadFailure||_sabCasesReadFailure.code==='local-read-cooldown'||sabR31QuotaBlocked()))sabR13ShowCasesFailure(err);
@@ -4627,7 +4715,7 @@ function fullLoadCases(manual){
       if(cu!==requestUser||_ckBase()!==requestScope)return 0;
       if(e&&e.sabCompletedBranchReads>0)sabR29RecordFullRead(e.sabCompletedBranchReads);
       setFS(false);
-      if(e&&(e.code==='resource-exhausted'||/quota|daily usage/i.test(String(e.message||'')))){
+      if(sabR25IsQuotaError(e)){
         if(typeof sabR25QuotaNotice==='function')sabR25QuotaNotice(e);
         sabR23Notice('Firebase daily limit reached','The app cannot bypass Firebase quota. Existing Cases have NOT been deleted. Automatic full retries are suspended; retry after daily quota reset.');
       }
@@ -16318,6 +16406,8 @@ function deptClose(){
     const trusted=await sabP1Bind(profile,restoring,trustedTicket);
     if(!sabR41Authenticated())throw sabR41AuthError();
     launch();
+    const recoveryHost=document.getElementById('sabR64TrustedStatus');
+    if(recoveryHost){recoveryHost.textContent='';sabR64RenderRecovery(recoveryHost);}
     if(trustedWanted&&!trusted&&typeof toast==='function')toast('Trusted cache not enabled — RAM-only mode');
     sabApplyNavigation();
     sabWatchOwnProfile(profile);
@@ -19413,7 +19503,7 @@ async function sabP2ReadDirectory(s,state,guard){
  ensureSession(s);
  if(!record||!sabP2StateActive(ctx,state))return null;
  // A real client query must be allowed by the current Rules before decrypting.
- await db.collection('clients').limit(1).get({source:'server'});
+ await sabR64TrustedProbe(ctx,'clients');
  ensureSession(s);if(!sabP2StateActive(ctx,state))return null;
  let saved;
  try{
