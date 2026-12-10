@@ -7,6 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <!-- R12: Startup shows neutral auth status until a real failure; no Firebase data or permissions changed. -->
 <title>SHARI'AH ADVISORY BOARD</title>
+<meta name="sab-build" content="R65 controlled recovery">
 <meta name="sab-build" content="R64-trusted-cache-recovery">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='50' font-size='48'%3E%F0%9F%93%8B%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -589,7 +590,7 @@ const sabP1MarkerKey='sab_p1_trusted_session';
 let sabP1Context=null, sabP1PurgeFlight=null, sabP1WriteQueue=Promise.resolve();
 function sabP1HistoryKey(k){return /^sab_p1_history_\d{1,16}$/.test(k);}
 function sabP1MetadataKey(k){return /^sab_p1_(?:auto|full|history)_\d{1,16}$/.test(k);}
-function sabR53SafeKey(k){return k===sabR53LedgerKey||k===sabP1EpochKey||k===sabP1PendingKey||sabP1MetadataKey(k)||/^(sab_reads_\d{4}-\d{2}-\d{2}|sab_r31_quota_until|sr_la|sr_ll)$/.test(k);}
+function sabR53SafeKey(k){return k==='sab_r65_recovery_at'||k===sabR53LedgerKey||k===sabP1EpochKey||k===sabP1PendingKey||sabP1MetadataKey(k)||/^(sab_reads_\d{4}-\d{2}-\d{2}|sab_r31_quota_until|sr_la|sr_ll)$/.test(k);}
 function sabR53SafeValue(k,v){
   if(sabP1HistoryKey(k)){
     try{
@@ -4219,6 +4220,13 @@ function sabR13ShowCasesFailure(err){
 function sabR64RenderRecovery(host){
   if(!host||!sabR41Authenticated()||!isSuperAdmin())return;
   const note=document.createElement('span');note.textContent=sabP1Active()?'Trusted device: ON (encrypted cache).':'Trusted device: OFF — no persistent case snapshot is available in this session.';host.appendChild(note);
+  if(sabP1Supported()&&sabMissingCaseSnapshot()&&!sabR31QuotaBlocked()){
+    const st=sabR33ReadStatus();
+    if(!sabR65RecoveryUsed()&&Number.isFinite(st.remaining)&&st.remaining<sabR64FullNeed()){
+      const b=document.createElement('button');b.type='button';b.className='btn bpri bsm';b.textContent='Recover Cases Now (+5,000 local reads)';
+      b.onclick=async()=>{b.disabled=true;try{const n=await sabR65Recover();note.textContent=window._ccLoaded?'Recovery completed: '+n+' cases loaded. Check Trusted cache status.':'Recovery not completed. Check the displayed error before retrying.';if(sabR65RecoveryUsed())b.remove();}catch(e){note.textContent='Recovery stopped: '+String(e.message||e.code||'error');}finally{b.disabled=false;}};host.appendChild(b);
+    }
+  }
   if(!sabP1Active()&&sabP1Supported()){
     const b=document.createElement('button');b.type='button';b.className='btn bout bsm';b.textContent='Enable Trusted device';
     b.onclick=async()=>{b.disabled=true;try{await sabR64EnableTrusted();note.textContent=sabP1Active()?'Trusted device: ON — next successful complete download will be encrypted.':'Trusted device could not be enabled.';if(sabP1Active())b.remove();}catch(e){note.textContent='Trusted device not enabled: '+String(e.message||e.code||'error');}finally{b.disabled=false;}};host.appendChild(b);
@@ -4332,6 +4340,30 @@ window.sabR29ReadProtectionStatus=sabR29FullReadStatus;
 // R31: shared browser cooldown for quota errors and per-scope full snapshots.
 // R33 — local rolling 24-hour heavy-read budget, shared across app accounts on this origin.
 var SAB_R33_READ_BUDGET=18000;
+// R65: one explicitly approved local recovery window per rolling 24 hours.
+// Never clear the ledger; never bypass server quota, auth or Firestore Rules.
+const SAB_R65_RECOVERY_KEY='sab_r65_recovery_at', SAB_R65_EXTRA=5000;
+function sabR65RecoveryAt(){return Number(sabSessionStore.getItem(SAB_R65_RECOVERY_KEY)||0);}
+function sabR65RecoveryUsed(){const t=sabR65RecoveryAt();return t>0&&Date.now()-t<86400000;}
+function sabR65Limit(){return SAB_R33_READ_BUDGET+(sabP1Active()&&sabR65RecoveryUsed()?SAB_R65_EXTRA:0);}
+async function sabR65Recover(){
+  if(!sabR41Authenticated()||!isSuperAdmin()||!sabP1Supported()||!sabMissingCaseSnapshot()||sabR31QuotaBlocked()||_fullLoadInFlight||_slRunning||window._savingCase)throw Error('Recovery unavailable for this session.');
+  if(sabR65RecoveryUsed())throw Error('Recovery already approved within the last 24 hours.');
+  if(!confirm('Confirm that Firebase Console current quota shows enough reads for a complete download (about 4,000 plus safety margin). Approve up to 5,000 additional LOCAL reads for 24 hours, once per browser, on this private trusted device? The Firebase quota and all existing reservations remain unchanged.'))return 0;
+  if(!sabP1Active()&&!await sabR64EnableTrusted())return 0;
+  const ctx=sabP1Context;
+  if(sabR31FullCooldown(_ckBase(),true))throw Error("Recent full-load attempt: retry recovery after 30 seconds.");
+  if(!sabP1Active(ctx)||!sabMissingCaseSnapshot()||sabR31QuotaBlocked()||_fullLoadInFlight||_slRunning||window._savingCase)throw Error('Recovery conditions changed; no download sent.');
+  await sabR34Locked(()=>{
+    if(!sabP1Active(ctx)||sabR65RecoveryUsed()||sabR31QuotaBlocked()||_fullLoadInFlight||!sabMissingCaseSnapshot())throw Error('Recovery no longer available.');
+    const st=sabR33ReadStatus(),need=sabR64FullNeed();
+    if(!Number.isFinite(st.estimatedReservedOrDownloaded)||SAB_R33_READ_BUDGET+SAB_R65_EXTRA-st.estimatedReservedOrDownloaded<need)throw Error('Even the bounded recovery budget cannot fit a complete snapshot. No download sent.');
+    sabSessionStore.setItem(SAB_R65_RECOVERY_KEY,String(Date.now()));
+  },true);
+  if(!sabP1Active(ctx))throw sabR41AuthError();
+  // The normal manual path still enforces scoped queries, quota cooldown and full-load protection.
+  return fullLoadCases(true);
+}
 // R43: bounded operational reserve, never available to bulk queries.
 var SAB_R43_OPERATIONAL_RESERVE=500;
 // R44: notification lookups may use only the first 200 of the existing operational reserve.
@@ -4344,7 +4376,7 @@ function sabR33ReadLedger(){
 }
 function sabR33StoreLedger(a){sabSessionStore.setItem(SAB_R33_READ_KEY,JSON.stringify(a));}
 function sabR33ReadStatus(){
-  try{var rows=sabR33ReadLedger(),used=rows.reduce((n,x)=>n+x.n,0);return {localRolling24hBudget:SAB_R33_READ_BUDGET,estimatedReservedOrDownloaded:used,remaining:Math.max(0,SAB_R33_READ_BUDGET-used),operationalLimit:SAB_R33_READ_BUDGET+SAB_R43_OPERATIONAL_RESERVE,operationalRemaining:Math.max(0,SAB_R33_READ_BUDGET+SAB_R43_OPERATIONAL_RESERVE-used),quotaCooldown:sabR31QuotaBlocked(),scope:'This browser origin only; not Firebase project usage',operations:rows.map(({label,n,at})=>({label,n,at}))};}
+  try{var rows=sabR33ReadLedger(),used=rows.reduce((n,x)=>n+x.n,0);return {localRolling24hBudget:SAB_R33_READ_BUDGET,effectiveLocalBudget:sabR65Limit(),recoveryActive:sabR65Limit()>SAB_R33_READ_BUDGET,estimatedReservedOrDownloaded:used,remaining:Math.max(0,sabR65Limit()-used),operationalLimit:sabR65Limit()+SAB_R43_OPERATIONAL_RESERVE,operationalRemaining:Math.max(0,sabR65Limit()+SAB_R43_OPERATIONAL_RESERVE-used),quotaCooldown:sabR31QuotaBlocked(),scope:'This browser origin only; not Firebase project usage',operations:rows.map(({label,n,at})=>({label,n,at}))};}
   catch(e){return {error:e.message,scope:'Heavy reads paused until local storage is available'};}
 }
 window.sabReadBudgetStatus=sabR33ReadStatus;
@@ -4358,7 +4390,7 @@ function sabR33Reserve(n,label){
   var essential=n===1&&['Document read','Transaction read','Routine case save','Case number verification','Trusted cache authorization'].includes(label);
   var noticeLookup=(label==='Notification active-user page' && n>=1 && n<=25)||(label==='Notification canonical profile' && n===1);
   var userLookup=(label==='Owner directory page'&&n<=25)||(label==='Owner access probe'&&n===1);
-  var limit=SAB_R33_READ_BUDGET+(essential?SAB_R43_OPERATIONAL_RESERVE:userLookup?400:noticeLookup?SAB_R44_NOTIFICATION_RESERVE:0);
+  var limit=sabR65Limit()+(essential?SAB_R43_OPERATIONAL_RESERVE:userLookup?400:noticeLookup?SAB_R44_NOTIFICATION_RESERVE:0);
   if(!Number.isFinite(n)||n<1||used+n>limit)throw Object.assign(Error('Local '+(essential?'operational':'heavy-read')+' budget: '+used+' / '+limit+' used or reserved. Cached data retained. No query sent.'),{code:'local-read-budget'});
   var row={id:Date.now()+'-'+(Math.random().toString(36).slice(2)||'0'),at:Date.now(),n,label};rows.push(row);sabR33StoreLedger(rows);
   return row.id;
@@ -4643,7 +4675,7 @@ function sabR64BudgetReady(need){
   if(status.remaining>=need)return {ok:true,need,remaining:status.remaining,next:null};
   let used=status.estimatedReservedOrDownloaded,next=null;
   for(const r of status.operations.slice().sort((a,b)=>a.at-b.at)){
-    used-=r.n;if(SAB_R33_READ_BUDGET-used>=need){next=r.at+86400000+1000;break;}
+    used-=r.n;if(sabR65Limit()-used>=need){next=r.at+86400000+1000;break;}
   }
   return {ok:false,need,remaining:status.remaining,next};
 }
