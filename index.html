@@ -19325,6 +19325,116 @@ function writeGuard(tx,r){tx.update(guardRef(),{[revField]:r});}
 async function checkGuard(tx,expected,s){const d=await tx.get(guardRef());ensureSession(s);must(d.exists&&eq(revision(d.data()),expected),'Client directory changed in another session. Reopen or refresh and retry; nothing overwritten.');}
 const metaKey=()=>_ckClients()+'_r38meta';
 function loadMeta(state){if(state.r38MetaLoaded)return;state.r38MetaLoaded=true;try{const m=JSON.parse(sabSessionStore.getItem(metaKey())||'null');if(state.hasCache&&m&&typeof m.directory==='string'&&Number.isFinite(m.fullAt)){state.r38Directory=m.directory;state.r38FullAt=m.fullAt;}}catch(e){}}
+// P2: Owner-only encrypted Client snapshot; reuse P1 database, lock and cleanup.
+let sabP2WriteQueue=Promise.resolve();
+function sabP2AAD(ctx){
+ return new TextEncoder().encode(JSON.stringify(['SAB-P2-CLIENTS-v1',ctx.uid,ctx.scope,ctx.epoch]));
+}
+function sabP2Disk(ctx,mode,record){
+ return sabP1Locked(async()=>{
+  if(!sabP1Active(ctx))return null;
+  const d=await idbOpen();if(!d)return null;
+  try{
+   if(!sabP1Active(ctx))return null;
+   return await new Promise((resolve,reject)=>{
+    const tx=d.transaction('snapshots',mode==='get'?'readonly':'readwrite');
+    const store=tx.objectStore('snapshots'),key='sab_p2_clients_'+ctx.scope;
+    let result=null;
+    const req=mode==='get'?store.get(key):mode==='put'?store.put(record,key):store.delete(key);
+    req.onsuccess=()=>{result=req.result;};
+    tx.oncomplete=()=>resolve(mode==='get'?(result||null):true);
+    tx.onabort=tx.onerror=()=>reject(tx.error||Error('Client cache transaction failed'));
+   });
+  }finally{d.close();}
+ });
+}
+// Preserve plain values and Firestore Timestamp/GeoPoint exactly. Unsupported
+// values must stay RAM-only, never silently turn into different identity data.
+function sabP2Encode(v){
+ if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
+ if(Array.isArray(v))return ['a',v.map(sabP2Encode)];
+ if(v instanceof firebase.firestore.Timestamp)return ['t',v.seconds,v.nanoseconds];
+ if(v instanceof firebase.firestore.GeoPoint)return ['g',v.latitude,v.longitude];
+ if(v instanceof Date&&Number.isFinite(v.getTime()))return ['d',v.getTime()];
+ if(v&&typeof v==='object'&&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null))return ['o',Object.entries(v).map(([k,x])=>[k,sabP2Encode(x)])];
+ throw Error('Unsupported Client cache value');
+}
+function sabP2Decode(v){
+ if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
+ if(!Array.isArray(v))throw Error('Invalid Client cache value');
+ if(v[0]==='a'&&v.length===2&&Array.isArray(v[1]))return v[1].map(sabP2Decode);
+ if(v[0]==='o'&&v.length===2&&Array.isArray(v[1])){
+  const keys=new Set();return Object.fromEntries(v[1].map(p=>{
+   if(!Array.isArray(p)||p.length!==2||typeof p[0]!=='string'||keys.has(p[0]))throw Error('Invalid Client cache object');
+   keys.add(p[0]);return [p[0],sabP2Decode(p[1])];
+  }));
+ }
+ if(v[0]==='t'&&v.length===3&&Number.isSafeInteger(v[1])&&Number.isInteger(v[2])&&v[2]>=0&&v[2]<1000000000)return new firebase.firestore.Timestamp(v[1],v[2]);
+ if(v[0]==='g'&&v.length===3&&Number.isFinite(v[1])&&Number.isFinite(v[2]))return new firebase.firestore.GeoPoint(v[1],v[2]);
+ if(v[0]==='d'&&v.length===2&&Number.isSafeInteger(v[1])&&Math.abs(v[1])<=8640000000000000)return new Date(v[1]);
+ throw Error('Invalid Client cache type');
+}
+function sabP2ValidRows(rows){
+ return Array.isArray(rows)&&rows.every(c=>c&&typeof c.id==='string'&&c.id.length>0&&active(c))&&new Set(rows.map(c=>c.id)).size===rows.length;
+}
+function sabP2StateActive(ctx,state){
+ return sabP1Active(ctx)&&_clientLoadState===state&&state.uid===ctx.uid&&state.scope===ctx.scope;
+}
+function sabP2PersistDirectory(state){
+ const ctx=sabP1Context;
+ if(!ctx||!sabP2StateActive(ctx,state)||!state.verified||!state.hasCache)return;
+ const directory=state.r38Directory,fullAt=state.r38FullAt;
+ // No revision marker => no reliable disk reuse. Do not initialise it here.
+ if(typeof directory!=='string'||!directory||state.r38Guard?.directory!==directory||!Number.isSafeInteger(fullAt)||fullAt<=0||fullAt>Date.now()||!sabP2ValidRows(_clients))return;
+ const tag=JSON.stringify([directory,fullAt]);
+ if(state.sabP2SavedTag===tag||state.sabP2PendingTag===tag)return;
+ let plain;
+ try{plain=new TextEncoder().encode(JSON.stringify({v:1,directory,fullAt,rows:sabP2Encode(_clients)}));}
+ catch(e){console.warn('Client snapshot not suitable for persistent cache; RAM-only fallback.');return;}
+ state.sabP2PendingTag=tag;
+ const job=sabP2WriteQueue.then(async()=>{
+  if(!sabP2StateActive(ctx,state))return;
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:sabP2AAD(ctx)},ctx.key,plain);
+  if(!sabP2StateActive(ctx,state))return;
+  if(await sabP2Disk(ctx,'put',{iv,encrypted}))state.sabP2SavedTag=tag;
+ }).catch(e=>{console.warn('Trusted Client cache write failed; RAM-only remains available.');});
+ sabP2WriteQueue=job;
+ sabR35CacheWrites.add(job);
+ job.finally(()=>{sabR35CacheWrites.delete(job);if(state.sabP2PendingTag===tag)state.sabP2PendingTag=null;});
+}
+async function sabP2ReadDirectory(s,state,guard){
+ const ctx=sabP1Context;
+ if(!ctx||!sabP2StateActive(ctx,state)||state.hasCache||state.sabP2RestoreTried||!guard.directory)return null;
+ state.sabP2RestoreTried=true;
+ let record;
+ try{record=await sabP2Disk(ctx,'get');}
+ catch(e){console.warn('Trusted Client cache unavailable; use server directory.');return null;}
+ ensureSession(s);
+ if(!record||!sabP2StateActive(ctx,state))return null;
+ // A real client query must be allowed by the current Rules before decrypting.
+ await db.collection('clients').limit(1).get({source:'server'});
+ ensureSession(s);if(!sabP2StateActive(ctx,state))return null;
+ let saved;
+ try{
+  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:record.iv,additionalData:sabP2AAD(ctx)},ctx.key,record.encrypted);
+  const raw=JSON.parse(new TextDecoder().decode(plain));
+  if(raw.v!==1||typeof raw.directory!=='string'||!raw.directory||!Number.isSafeInteger(raw.fullAt)||raw.fullAt<=0||raw.fullAt>Date.now())throw Error('Invalid Client cache metadata');
+  const rows=sabP2Decode(raw.rows);
+  if(!sabP2ValidRows(rows))throw Error('Invalid Client cache rows');
+  saved={directory:raw.directory,fullAt:raw.fullAt,rows};
+ }catch(e){
+  console.warn('Trusted Client cache invalid; use server directory.');
+  return null;
+ }
+ ensureSession(s);if(!sabP2StateActive(ctx,state)||state.hasCache)return null;
+ if(saved.directory!==guard.directory||Date.now()-saved.fullAt>6*60*60*1000)return null;
+ // Recheck revision after the permission probe/decryption, so the current guard
+ // (including its serial) is the one passed into the existing write transaction.
+ const latest=await readGuard(s);
+ ensureSession(s);if(!sabP2StateActive(ctx,state)||state.hasCache)return null;
+ return {guard:latest,snapshot:latest.directory===saved.directory?saved:null,ctx};
+}
 function persistDirectory(state){
  try{
   sabSessionStore.setItem(_ckClients(),JSON.stringify(_clients));
@@ -19332,6 +19442,7 @@ function persistDirectory(state){
   if(typeof state.r38Directory==='string'&&state.r38FullAt)sabSessionStore.setItem(metaKey(),JSON.stringify({directory:state.r38Directory,fullAt:state.r38FullAt}));
   else sabSessionStore.removeItem(metaKey());
  }catch(e){try{sabSessionStore.removeItem(metaKey());}catch(_){}console.warn('Client cache not persisted',e);}
+ sabP2PersistDirectory(state);
 }
 function visibleRender(){if(_currentPg==='clients')renderClients();}
 // Read-only, quota-metered, single-flight directory. The first R38 view uses
@@ -19345,19 +19456,30 @@ async function directory({manual=false,forWrite=false,existingOnly=false}={}){
  state.pending=true;state.error='';visibleRender();
  state.promise=(async()=>{
   let guard=await readGuard(s);
-  const before=state.r38Directory;
+  const restored=await sabP2ReadDirectory(s,state,guard);
+  ensureSession(s);must(_clientLoadState===state,'Directory scope changed.');
+  if(restored)guard=restored.guard;
+  const candidate=restored&&sabP2StateActive(restored.ctx,state)&&!state.hasCache?restored.snapshot:null;
+  const cacheState=candidate?{hasCache:true,r38Directory:candidate.directory,r38FullAt:candidate.fullAt}:state;
+  const before=cacheState.r38Directory;
   const sameVersion=typeof before==='string'&&before===guard.directory;
-  const age=now-(state.r38FullAt||0);
+  const age=(candidate?Date.now():now)-(cacheState.r38FullAt||0);
   // Legacy HTML writes have no revision marker, so a fresh full directory is
   // periodically required before identity writes, even with matching revision.
-  const verifiedExistingCache=existingOnly&&forWrite&&sameVersion&&!!guard.directory&&state.hasCache&&state.r38FullAt&&age<=6*60*60*1000;
-  const full=!state.hasCache||!sameVersion||!state.r38FullAt||(!verifiedExistingCache&&age>(forWrite?30*60*1000:6*60*60*1000))||(manual&&age>5*60*1000);
+  const verifiedExistingCache=existingOnly&&forWrite&&sameVersion&&!!guard.directory&&cacheState.hasCache&&cacheState.r38FullAt&&age<=6*60*60*1000;
+  const full=!cacheState.hasCache||!sameVersion||!cacheState.r38FullAt||(!verifiedExistingCache&&age>(forWrite?30*60*1000:6*60*60*1000))||(manual&&age>5*60*1000);
   if(full){
    const snap=await sabR33Query(db.collection('clients'),Math.max(2501,_clients.length+1001),'Client directory (read only)',Math.max(2,_clients.length+1));
    ensureSession(s);
    const last=await readGuard(s);must(last.directory===guard.directory,'Directory changed during refresh. No writes; retry refresh once.');guard=last;
    _clients=snap.docs.map(d=>({...d.data(),id:d.id})).filter(active).sort((a,b)=>compareName(a.naam,b.naam));
    state.r38FullAt=Date.now();state.hasCache=true;invalidateClientIndex();
+  }else if(candidate){
+   ensureSession(s);must(sabP2StateActive(restored.ctx,state)&&!state.hasCache,'Trusted Client scope changed.');
+   _clients=candidate.rows.sort((a,b)=>compareName(a.naam,b.naam));
+   state.r38FullAt=candidate.fullAt;state.hasCache=true;
+   state.sabP2SavedTag=JSON.stringify([candidate.directory,candidate.fullAt]);
+   invalidateClientIndex();
   }
   ensureSession(s);must(_clientLoadState===state,'Directory scope changed.');
   state.r38Directory=guard.directory;state.r38Guard=guard;state.r38Checked=Date.now();state.verified=true;state.serverAt=Date.now();state.cachedAt=state.serverAt;state.error='';persistDirectory(state);
