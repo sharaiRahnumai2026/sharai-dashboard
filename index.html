@@ -1,14 +1,11 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta name="robots" content="noindex,nofollow,noarchive">
 <meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <!-- R12: Startup shows neutral auth status until a real failure; no Firebase data or permissions changed. -->
 <title>SHARI'AH ADVISORY BOARD</title>
-<meta name="sab-build" content="R66 client recovery">
-<meta name="sab-build" content="R64-trusted-cache-recovery">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='50' font-size='48'%3E%F0%9F%93%8B%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -580,153 +577,111 @@ document.addEventListener('DOMContentLoaded', function(){
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script>
-// R63/P1: default RAM-only; only an explicitly trusted, verified Owner
-// session may persist encrypted case snapshots in the separate cache database.
+// R53: no persistent case, identity, notification, draft or setting payloads.
+// The only persistent application values are bounded numeric read counters/cooldowns.
 const sabR53Memory=new Map(), sabR53CaseMemory=new Map();
+function sabVaultReadLabel(v){
+ const permitted=['Case full/scoped snapshot','Case incremental sync','Client directory (read only)','Client directory','Notification active-user page','Notification canonical profile','Case number verification','Document read','Transaction read','Routine case save','Bounded query','Unbounded query','Owner directory page','Owner access probe'];
+ return permitted.includes(v)?v:'Other / older reservations';
+}
 const sabR53LedgerKey='sab_r33_read_reservations_v1_sharai-rehnumai-master-file';
-const sabP1DB='sab_trusted_cases_v1';
-const sabP1EpochKey='sab_p1_epoch', sabP1PendingKey='sab_p1_purge_pending';
-const sabP1MarkerKey='sab_p1_trusted_session';
-let sabP1Context=null, sabP1PurgeFlight=null, sabP1WriteQueue=Promise.resolve();
-function sabP1HistoryKey(k){return /^sab_p1_history_\d{1,16}$/.test(k);}
-function sabP1MetadataKey(k){return /^sab_p1_(?:auto|full|history)_\d{1,16}$/.test(k);}
-function sabR53SafeKey(k){return k==='sab_r66_client_recovery_at'||k==='sab_r65_recovery_at'||k===sabR53LedgerKey||k===sabP1EpochKey||k===sabP1PendingKey||sabP1MetadataKey(k)||/^(sab_reads_\d{4}-\d{2}-\d{2}|sab_r31_quota_until|sr_la|sr_ll)$/.test(k);}
-function sabR53SafeValue(k,v){
-  if(sabP1HistoryKey(k)){
-    try{
-      const a=JSON.parse(v);
-      if(!Array.isArray(a)||a.length>1000||!a.every(x=>Array.isArray(x)&&x.length===2&&Number.isSafeInteger(x[0])&&x[0]>0&&Number.isSafeInteger(x[1])&&x[1]>=0))return null;
-      return JSON.stringify(a);
-    }catch(e){return null;}
-  }
-  if(k===sabP1PendingKey)return v==='1'?v:null;
-  if(k===sabR53LedgerKey){try{const a=JSON.parse(v);if(!Array.isArray(a))return null;return JSON.stringify(a.filter(x=>x&&typeof x.id==='string'&&/^\d+-[a-z0-9.]+$/.test(x.id)&&Number.isFinite(x.at)&&Number.isFinite(x.n)&&x.n>=0).map(x=>({id:x.id,at:x.at,n:x.n})));}catch(e){return null;}}
-  return /^\d{1,16}$/.test(v)?v:null;
-}
+function sabR53SafeKey(k){return k===sabR53LedgerKey||/^(sab_reads_\d{4}-\d{2}-\d{2}|sab_r31_quota_until|sr_la|sr_ll|sab_vault_full_attempt_[a-zA-Z0-9_-]{1,220}|sab_vault_full_known_count)$/.test(k);}
+function sabR53SafeValue(k,v){if(k===sabR53LedgerKey){try{const a=JSON.parse(v);if(!Array.isArray(a))return null;return JSON.stringify(a.filter(x=>x&&typeof x.id==='string'&&/^\d+-[a-z0-9.]+$/.test(x.id)&&Number.isFinite(x.at)&&Number.isFinite(x.n)&&x.n>=0).map(x=>({id:x.id,at:x.at,n:x.n,label:sabVaultReadLabel(x.label)})));}catch(e){return null;}}return /^\d{1,16}$/.test(v)?v:null;}
 const sabSessionStore={get length(){return this.keys().length;},keys(){let a=[...sabR53Memory.keys()];try{for(let i=0;i<window.localStorage.length;i++){const k=window.localStorage.key(i);if(sabR53SafeKey(k)&&!a.includes(k))a.push(k);}}catch(e){}return a;},key(i){return this.keys()[i]??null;},getItem(k){k=String(k);if(!sabR53SafeKey(k))return sabR53Memory.get(k)??null;const v=window.localStorage.getItem(k);if(v===null)return null;const safe=sabR53SafeValue(k,v);if(safe===null)throw Error('Read safety counter invalid');return safe;},setItem(k,v){k=String(k);v=String(v);if(!sabR53SafeKey(k)){sabR53Memory.set(k,v);return;}const safe=sabR53SafeValue(k,v);if(safe===null)throw Error('Invalid read safety counter');window.localStorage.setItem(k,safe);},removeItem(k){k=String(k);sabR53Memory.delete(k);if(sabR53SafeKey(k))window.localStorage.removeItem(k);}};
-function sabR53PurgeLegacyStorage(){
-  for(const st of [window.localStorage,window.sessionStorage]){
-    for(let i=st.length-1;i>=0;i--){
-      const k=st.key(i);if(!k)continue;
-      if(st===window.sessionStorage&&k===sabR59LogoutKey&&st.getItem(k)==='1')continue;
-      if(st===window.sessionStorage&&k===sabP1MarkerKey){if(!sabP1ReadMarker())st.removeItem(k);continue;}
-      if(sabR53SafeKey(k)){
-        const v=sabR53SafeValue(k,st.getItem(k));
-        if(v===null){if(sabP1MetadataKey(k)){st.removeItem(k);continue;}throw Error('Invalid existing read counter; contact administrator');}
-        st.setItem(k,v);continue;
-      }
-      if(/^(sab|sr_|ss_freq_|caseAutoSave|caseEditDraft:)/i.test(k))st.removeItem(k);
-    }
-  }
-}
+function sabR53PurgeLegacyStorage(){for(const st of [window.localStorage,window.sessionStorage]){for(let i=st.length-1;i>=0;i--){const k=st.key(i);if(!k)continue;if(st===window.sessionStorage&&(k===sabVaultSessionKey||(k===sabR59LogoutKey&&st.getItem(k)==='1')))continue;if(sabR53SafeKey(k)){const v=sabR53SafeValue(k,st.getItem(k));if(v===null)throw Error('Invalid existing read counter; contact administrator');st.setItem(k,v);continue;}if(/^(sab|sr_|ss_freq_|caseAutoSave|caseEditDraft:)/i.test(k))st.removeItem(k);}}}
 function sabR53DeleteDB(name){return new Promise((resolve,reject)=>{if(!window.indexedDB)return resolve();const r=window.indexedDB.deleteDatabase(name);r.onsuccess=()=>resolve();r.onerror=()=>reject(Error('Old confidential cache cleanup failed'));r.onblocked=()=>reject(Error('Close all old SAB tabs and reload to clean confidential cache.'));});}
-async function sabR53PrivacyInit(){
-  sabR53PurgeLegacyStorage();
-  await sabR53DeleteDB('sab_cache'); // delete LEGACY plaintext cache, not sabP1DB
-  if(window.indexedDB&&typeof window.indexedDB.databases==='function'){
-    const list=await window.indexedDB.databases();
-    for(const d of list){if(d.name&&d.name.startsWith('firestore/')&&d.name.includes('sharai-rehnumai-master-file'))await sabR53DeleteDB(d.name);}
-  }
-  if(window.localStorage.getItem(sabP1PendingKey)==='1')await sabP1WipeAll();
+async function sabR53PrivacyInit(){sabR53PurgeLegacyStorage();await sabR53DeleteDB('sab_cache');if(window.indexedDB&&typeof window.indexedDB.databases==='function'){const list=await window.indexedDB.databases();for(const d of list){if(d.name&&d.name.startsWith('firestore/')&&d.name.includes('sharai-rehnumai-master-file'))await sabR53DeleteDB(d.name);}}}
+function sabR53ClearSession(){sabR53Memory.clear();sabR53CaseMemory.clear();sabVaultLock();}
+const sabVaultSessionKey='sab_vault_tab_unlock_v1',sabVaultDB='sab_encrypted_scoped_v1';
+let sabVaultKey=null,sabVaultUid='',sabVaultGeneration=0,sabVaultOpenPromise=null,sabVaultQueue=Promise.resolve();
+const sabVaultStats={caseHits:0,clientHits:0,caseMisses:0,clientMisses:0,writeFailures:0,lastIssue:''};
+function sabVaultSupported(){return !!(window.isSecureContext&&window.indexedDB&&window.crypto?.subtle);}
+function sabVaultLock(){sabVaultGeneration++;sabVaultKey=null;sabVaultUid='';try{sessionStorage.removeItem(sabVaultSessionKey);}catch(e){}}
+function sabVaultCurrent(uid,generation){return generation===sabVaultGeneration&&uid===sabVaultUid&&firebase.auth().currentUser?.uid===uid;}
+const sabVaultEncode=v=>new TextEncoder().encode(v);
+function sabVaultB64(bytes){return btoa(String.fromCharCode(...bytes));}
+function sabVaultUnb64(v){return Uint8Array.from(atob(v),x=>x.charCodeAt(0));}
+async function sabVaultUnlock(password,uid){
+ sabVaultLock();if(!sabVaultSupported())return false;
+ const generation=sabVaultGeneration;
+ try{
+   await sabVaultOpen();
+   const base=await crypto.subtle.importKey('raw',sabVaultEncode(password),'PBKDF2',false,['deriveBits']);
+   const bytes=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:sabVaultEncode('SAB-scoped-cache-v1:'+uid),iterations:600000},base,256));
+   const key=await crypto.subtle.importKey('raw',bytes,{name:'AES-GCM'},false,['encrypt','decrypt']);
+   if(generation!==sabVaultGeneration||firebase.auth().currentUser?.uid!==uid){bytes.fill(0);return false;}
+   try{sessionStorage.setItem(sabVaultSessionKey,JSON.stringify({uid,key:sabVaultB64(bytes)}));}finally{bytes.fill(0);}
+   sabVaultKey=key;sabVaultUid=uid;return true;
+ }catch(e){sabVaultStats.lastIssue='Encrypted cache unlock unavailable';return false;}
 }
-function sabR53ClearSession(){sabR53Memory.clear();sabR53CaseMemory.clear();}
+async function sabVaultResume(uid){
+ if(!sabVaultSupported())return false;
+ const generation=++sabVaultGeneration;
+ try{
+   await sabVaultOpen();
+   const entry=JSON.parse(sessionStorage.getItem(sabVaultSessionKey)||'null');
+   if(entry?.uid!==uid||typeof entry.key!=='string')return false;
+   const bytes=sabVaultUnb64(entry.key);if(bytes.length!==32)return false;
+   let key;try{key=await crypto.subtle.importKey('raw',bytes,{name:'AES-GCM'},false,['encrypt','decrypt']);}finally{bytes.fill(0);}
+   if(generation!==sabVaultGeneration||firebase.auth().currentUser?.uid!==uid)return false;
+   sabVaultUid=uid;sabVaultKey=key;return true;
+ }catch(e){sabVaultStats.lastIssue='Tab cache key unavailable';return false;}
+}
+function sabVaultOpen(){
+ if(!sabVaultSupported())return Promise.reject(Error('Encrypted cache unavailable in this browser/origin.'));
+ if(!sabVaultOpenPromise)sabVaultOpenPromise=new Promise((resolve,reject)=>{
+   const r=indexedDB.open(sabVaultDB,1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains('entries'))r.result.createObjectStore('entries',{keyPath:'id'});};
+   r.onsuccess=()=>{r.result.onversionchange=()=>{r.result.close();sabVaultOpenPromise=null;};resolve(r.result);};
+   r.onerror=()=>reject(r.error||Error('Cache open failed'));r.onblocked=()=>reject(Error('Cache open blocked'));
+ }).catch(e=>{sabVaultOpenPromise=null;throw e;});
+ return sabVaultOpenPromise;
+}
+function sabVaultContext(kind){
+ if(!sabR41Authenticated()||!sabVaultKey||!sabVaultCurrent(sabVaultUid,sabVaultGeneration))return null;
+ if(kind==='clients'&&!isSuperAdmin())return null;
+ const uid=sabVaultUid,scope=_ckBase(),signature=sabCacheScopeSignature(),generation=sabVaultGeneration,key=sabVaultKey;
+ return {uid,scope,signature,generation,key,id:uid+'|'+scope+'|'+kind,valid:()=>sabVaultCurrent(uid,generation)&&sabR41Authenticated()&&_ckBase()===scope&&sabCacheScopeSignature()===signature&&(kind!=='clients'||isSuperAdmin())};
+}
+async function sabVaultGetRow(id){
+ const d=await sabVaultOpen();return new Promise((resolve,reject)=>{const r=d.transaction('entries','readonly').objectStore('entries').get(id);r.onsuccess=()=>resolve(r.result||null);r.onerror=()=>reject(r.error);});
+}
+async function sabVaultRead(kind){
+ const c=sabVaultContext(kind);if(!c)return null;
+ const stat=kind==='cases'?'case':'client';
+ try{
+   const row=await sabVaultGetRow(c.id);if(!row||!c.valid()){sabVaultStats[stat+'Misses']++;return null;}
+   const data=await crypto.subtle.decrypt({name:'AES-GCM',iv:row.iv,additionalData:sabVaultEncode(c.id+'|'+c.signature)},c.key,row.cipher);
+   const result=JSON.parse(new TextDecoder().decode(data));
+   if(!c.valid()||result.uid!==c.uid||result.signature!==c.signature||!Array.isArray(result.rows)||!Number.isFinite(result.fullAt)){sabVaultStats[stat+'Misses']++;return null;}
+   sabVaultStats[stat+'Hits']++;return result;
+ }catch(e){sabVaultStats[stat+'Misses']++;sabVaultStats.lastIssue=kind+' cache could not be unlocked';return null;}
+}
+function sabVaultWrite(kind,rows,meta={}){
+ const c=sabVaultContext(kind);if(!c)return Promise.resolve(false);
+ // Serialize immediately so later UI edits cannot mutate the saved snapshot.
+ const count=rows.length;let plain;try{plain=sabVaultEncode(JSON.stringify({uid:c.uid,signature:c.signature,rows,...meta}));}catch(e){return Promise.resolve(false);}
+ const task=sabVaultQueue.catch(()=>{}).then(async()=>{
+   if(!c.valid())return false;
+   const iv=crypto.getRandomValues(new Uint8Array(12));
+   const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:sabVaultEncode(c.id+'|'+c.signature)},c.key,plain);
+   plain.fill(0);if(!c.valid())return false;
+   const d=await sabVaultOpen();if(!c.valid())return false;
+   return new Promise((resolve,reject)=>{const tx=d.transaction('entries','readwrite');tx.objectStore('entries').put({id:c.id,uid:c.uid,iv,cipher,count});tx.oncomplete=()=>resolve(c.valid());tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});
+ }).catch(e=>{sabVaultStats.writeFailures++;sabVaultStats.lastIssue=kind+' cache write failed';return false;}).finally(()=>plain.fill(0));
+ sabVaultQueue=task;return task;
+}
+async function sabVaultRevoke(uid){
+ sabVaultLock();if(!uid||!sabVaultSupported())return;
+ await sabVaultQueue.catch(()=>{});
+ try{const d=await sabVaultOpen();await new Promise((resolve,reject)=>{const tx=d.transaction('entries','readwrite'),r=tx.objectStore('entries').openCursor();r.onsuccess=()=>{const c=r.result;if(c){if(c.value.uid===uid)c.delete();c.continue();}};tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});}catch(e){sabVaultStats.lastIssue='Revoked cache deletion failed';}
+}
+async function sabVaultKnownCount(kind){
+ const c=sabVaultContext(kind);if(!c)return 0;
+ try{const r=await sabVaultGetRow(c.id);return c.valid()&&Number.isSafeInteger(r?.count)?r.count:0;}catch(e){return 0;}
+}
+function sabVaultFullAttemptKey(){return 'sab_vault_full_attempt_'+_ckBase();}
+window.sabVaultDiagnostics=()=>({supported:sabVaultSupported(),unlocked:!!sabVaultKey,scope:typeof _ckBase==='function'?_ckBase():null,...sabVaultStats,fullReadAccess:typeof sabHasAllCaseRead==='function'&&sabHasAllCaseRead(),snapshotMaxAgeMinutes:typeof sabHasAllCaseRead==='function'&&sabHasAllCaseRead()?null:30,incrementalCheckGapMinutes:30,additionalDiagnosticReads:0});
 
-// Trusted mode is intentionally limited to the verified full-access Owner.
-// Staff keeps the existing scoped RAM-only path until safe revocation-aware sync exists.
-function sabP1Supported(){return !!(window.isSecureContext&&['https:','http:'].includes(location.protocol)&&window.indexedDB&&window.crypto?.subtle&&navigator.locks?.request);}
-function sabP1ReadMarker(){
-  try{
-    const m=JSON.parse(window.sessionStorage.getItem(sabP1MarkerKey)||'null');
-    return m&&typeof m.uid==='string'&&m.uid.length>0&&m.uid.length<=128&&typeof m.scope==='string'&&m.scope.length>0&&m.scope.length<=300&&typeof m.epoch==='string'&&/^\d{1,16}$/.test(m.epoch)&&typeof m.secret==='string'&&/^[0-9a-f]{64}$/.test(m.secret)?m:null;
-  }catch(e){return null;}
-}
-function sabP1Epoch(){return window.localStorage.getItem(sabP1EpochKey)||'';}
-function sabP1Locked(fn){if(!sabP1Supported())return Promise.reject(Error('Trusted cache requires a supported secure browser origin.'));return navigator.locks.request('sab-p1-trusted-cache-v1',fn);}
-function sabP1Disable(){sabP1Context=null;window._sabR29FirestorePersistence='RAM only; persistent case cache disabled';}
-function sabP1Active(ctx=sabP1Context){
-  try{
-    const m=sabP1ReadMarker();
-    return !!(ctx&&ctx===sabP1Context&&m&&m.epoch===ctx.epoch&&m.uid===ctx.uid&&m.scope===ctx.scope&&m.secret===ctx.secret&&sabP1Supported()&&sabP1Epoch()===ctx.epoch&&window.localStorage.getItem(sabP1PendingKey)!=='1'&&sabR41Authenticated()&&typeof isSuperAdmin==='function'&&isSuperAdmin()&&cu.authUid===ctx.uid&&_ckBase()===ctx.scope);
-  }catch(e){return false;}
-}
-async function sabP1WipeLocked(){
-  // Invalidate old writers first. A failed deletion remains pending and blocks reuse.
-  const epoch=String(Math.max(Date.now(),Number(sabP1Epoch()||0)+1));
-  window.localStorage.setItem(sabP1PendingKey,'1');
-  window.localStorage.setItem(sabP1EpochKey,epoch);
-  await sabR53DeleteDB(sabP1DB);
-  for(let i=window.localStorage.length-1;i>=0;i--){const k=window.localStorage.key(i);if(k&&sabP1MetadataKey(k))window.localStorage.removeItem(k);}
-  window.localStorage.removeItem(sabP1PendingKey);
-  return epoch;
-}
-function sabP1WipeAll(){return sabP1Locked(sabP1WipeLocked);}
-async function sabP1FreshReset(wanted){
-  sabP1Disable();
-  const old=sabP1ReadMarker();
-  const existing=!!(old||sabP1Epoch()||window.localStorage.getItem(sabP1PendingKey)==='1');
-  if(!existing&&!wanted)return null;
-  if(!sabP1Supported()){
-    if(existing)throw Error('Previous trusted cache cleanup needs a supported secure origin. Clear site data before switching accounts.');
-    return null; // unsupported browser: remain RAM-only
-  }
-  const epoch=await sabP1WipeAll();
-  window.sessionStorage.removeItem(sabP1MarkerKey);
-  return wanted?epoch:null;
-}
-function sabP1PurgeOwned(){
-  sabP1Disable();
-  if(sabP1PurgeFlight)return sabP1PurgeFlight;
-  const marker=sabP1ReadMarker();
-  const job=(async()=>{
-    const pending=window.localStorage.getItem(sabP1PendingKey)==='1';
-    if(marker||pending){
-      await sabP1Locked(async()=>{
-        // If another login already wiped this generation, do not delete its new cache.
-        if(window.localStorage.getItem(sabP1PendingKey)==='1'||(marker&&sabP1Epoch()===marker.epoch))await sabP1WipeLocked();
-      });
-    }
-    window.sessionStorage.removeItem(sabP1MarkerKey);
-    return true;
-  })();
-  sabP1PurgeFlight=job;
-  job.then(()=>{if(sabP1PurgeFlight===job)sabP1PurgeFlight=null;},()=>{if(sabP1PurgeFlight===job)sabP1PurgeFlight=null;});
-  return job;
-}
-async function sabP1Bind(profile,restoring,ticket){
-  sabP1Disable();
-  const marker=sabP1ReadMarker();
-  if(!sabR41Authenticated()||!isSuperAdmin()||!sabP1Supported()){
-    if(marker)await sabP1PurgeOwned();
-    return false;
-  }
-  const uid=profile.authUid,scope=_ckBase();
-  return sabP1Locked(async()=>{
-    let m=marker;
-    if(restoring){
-      if(!m)return false;
-      if(m.uid!==uid||m.scope!==scope||m.epoch!==sabP1Epoch()||window.localStorage.getItem(sabP1PendingKey)==='1'){
-        // Wipe the old session only if it still owns the current generation.
-        if(m.epoch===sabP1Epoch()||window.localStorage.getItem(sabP1PendingKey)==='1')await sabP1WipeLocked();
-        window.sessionStorage.removeItem(sabP1MarkerKey);return false;
-      }
-    }else{
-      if(!ticket||ticket!==sabP1Epoch()||window.localStorage.getItem(sabP1PendingKey)==='1')return false;
-      const secret=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
-      m={uid,scope,epoch:ticket,secret};
-      window.sessionStorage.setItem(sabP1MarkerKey,JSON.stringify(m));
-    }
-    const bytes=Uint8Array.from(m.secret.match(/../g),h=>parseInt(h,16));
-    const key=await crypto.subtle.importKey('raw',bytes,{name:'AES-GCM'},false,['encrypt','decrypt']);
-    if(!sabR41Authenticated()||!isSuperAdmin()||cu.authUid!==uid||_ckBase()!==scope)return false;
-    sabP1Context={...m,key};
-    window._sabR29FirestorePersistence='Trusted Owner: encrypted IndexedDB case cache; Firebase SDK persistence OFF';
-    return true;
-  });
-}
-function sabP1FullAttemptKey(scope){return sabP1Active()&&scope===_ckBase()?'sab_p1_full_'+sabP1Context.epoch:'sab_r31_full_attempt_'+scope;}
-window.addEventListener('storage',e=>{
-  if(e.key===sabP1EpochKey||e.key===sabP1PendingKey||e.key===null){if(sabP1Context&&!sabP1Active())sabP1Disable();}
-});
 
 // Firebase global
 var db=null;
@@ -736,12 +691,9 @@ var sabR41InitPromise=null, sabR41SignOutPromise=null;
 const sabR59LogoutKey='sab_r59_signout_pending';
 function sabR59PendingLogout(){return window.sessionStorage.getItem(sabR59LogoutKey)==='1';}
 async function sabR59SignOut(){
+  sabVaultLock();
   window.sessionStorage.setItem(sabR59LogoutKey,'1');
-  sabP1Disable();
-  let cleanupError=null;
-  try{await sabR35ClearAfterWrites();}catch(e){cleanupError=e;}
   await firebase.auth().signOut();
-  if(cleanupError)throw cleanupError; // pending marker remains; next startup retries cleanup
   window.sessionStorage.removeItem(sabR59LogoutKey);
 }
 function sabR59CredentialError(e){return ['auth/invalid-login-credentials','auth/invalid-credential','auth/wrong-password','auth/user-not-found'].includes(typeof e==='string'?e:e?.code);}
@@ -786,7 +738,7 @@ function initFirebase(){
     // persistence on shared browsers: multiple staff accounts use this app.
     // A fixed HTTPS origin lets the app's OWN scoped cache be reused across
     // tabs and HTML updates. file:// filenames may not share browser storage.
-    window._sabR29FirestorePersistence='RAM only; persistent case cache disabled';
+    window._sabR29FirestorePersistence='SDK RAM only; application encrypted per-account cache when unlocked';
     // AUTH: session-only persistence, with server-verified profile restoration.
     if(sabR41InitPromise)return sabR41InitPromise;
     document.getElementById('lbtn').disabled=true;
@@ -1206,10 +1158,6 @@ function _cleanC(o){
     <p>Internal Case Management System</p>
     <div class="lf"><label for="lu">Account email</label><input id="lu" type="email" placeholder="Enter your account email" autocomplete="username"></div>
     <div class="lf"><label for="lp">Password</label><div style="position:relative"><input id="lp" type="password" placeholder="Enter password" autocomplete="current-password" style="padding-right:38px"><button type="button" id="lpToggle" aria-label="Show or hide password" onclick="var e=document.getElementById('lp');var show=e.type==='password';e.type=show?'text':'password';document.getElementById('lpToggle').textContent=show?'🔒':'👁';" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;font-size:1rem;padding:0">👁</button></div></div>
-    <label style="display:flex;align-items:flex-start;gap:8px;margin:12px 0;color:#40566d;font-size:.78rem;line-height:1.5">
-      <input id="sabP1TrustedDevice" type="checkbox" autocomplete="off" style="margin-top:3px;flex-shrink:0">
-      <span><strong>Trusted device</strong> — encrypted Case Cache (Super Admin only). Use only on your own protected computer. Logout clears the saved cache.</span>
-    </label>
     <button class="lbtn" id="lbtn" onclick="doLogin()">Login</button>
     <div class="lerr" id="lerr" role="alert" aria-live="polite"></div>
     <div class="sab-forgot-row"><button type="button" onclick="forgotPassword()">Forgot password?</button></div>
@@ -1279,24 +1227,21 @@ function _cleanC(o){
   <div id="sabR23ReadNotice" role="status" hidden style="margin:0 0 12px;padding:13px 16px;background:#fff5df;border:1px solid #eac481;border-radius:10px;color:#74420f;font-size:.82rem;line-height:1.7">
     <strong id="sabR23ReadTitle">Low-read mode</strong>
     <div id="sabR23ReadText"></div>
-    <button class="btn bout bsm" type="button" onclick="sabR23ManualFullLoad()" style="margin-top:7px">↻ Load full Cases (one-time, may use thousands of reads)</button>
   </div>
   <!-- DASHBOARD -->
   <div id="pg-dash" class="pg on">
-    <div id="sabR64TrustedStatus" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:.73rem;color:#36516d;margin:0 0 8px"></div>
-<div id="sabCasesLoadAlert" role="alert" hidden style="margin:2px 0 12px;padding:13px 15px;background:#fff6e8;border:1px solid #e8bb78;border-radius:10px;color:#78431b;font-size:.83rem;line-height:1.65">
+    <div id="sabCasesLoadAlert" role="alert" hidden style="margin:2px 0 12px;padding:13px 15px;background:#fff6e8;border:1px solid #e8bb78;border-radius:10px;color:#78431b;font-size:.83rem;line-height:1.65">
       <strong>Cases are not available yet.</strong>
       <div id="sabCasesLoadDetail"></div>
       <button type="button" class="btn bout bsm" style="margin-top:8px" onclick="sabR13RetryCases()">Retry reading permitted cases</button>
     </div>
-    <div id="sab56Unverified" class="sab56-notice" hidden>Cases are not fully verified. Counts below may be unavailable or incomplete; use the existing Retry/Refresh control.</div>
     <div class="cgrid sab56-top">
       <button class="card cp sab56-kpi sab56-blue" type="button" onclick="sab56Drill(()=>true)"><div class="cl">All Cases</div><div class="cn" id="sc0">0</div><small>All registered cases</small></button>
-      <button class="card grn cp sab56-kpi sab56-green" type="button" onclick="sab56Drill(c=>sab56Status(c)==='closed')"><div class="cl">Closed Cases</div><div class="cn" id="sc5">0</div><small id="sab56ClosedPct">—</small></button>
+      <button class="card grn cp sab56-kpi sab56-green" type="button" onclick="sab56Drill(c=>sab56Status(c)==='closed',{stat:'closed'})"><div class="cl">Closed Cases</div><div class="cn" id="sc5">0</div><small id="sab56ClosedPct">—</small></button>
       <button class="card red cp sab56-kpi sab56-red" type="button" onclick="sab56Drill(c=>sab56Status(c)!=='closed')"><div class="cl">Active Cases</div><div class="cn" id="sab56Active">0</div><small id="sab56ActivePct">—</small></button>
-      <div class="card sab56-resolution"><div id="sab56Donut"><span id="sab56DonutPct">—</span></div><div><b>Resolution Ratio</b><div><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='closed')" style="color:#27833e">● Closed</button> <button type="button" onclick="sab56Drill(c=>sab56Status(c)!=='closed')" style="color:#dc3535">● Active</button></div></div></div>
+      <div class="card sab56-resolution"><div id="sab56Donut"><span id="sab56DonutPct">—</span></div><div><b>Resolution Ratio</b><div><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='closed',{stat:'closed'})" style="color:#27833e">● Closed</button> <button type="button" onclick="sab56Drill(c=>sab56Status(c)!=='closed')" style="color:#dc3535">● Active</button></div></div></div>
       <section class="sab56-breakdown"><div class="sab58-breakhead"><b>Active Cases Breakdown</b><small id="sab58ActiveTotal">—</small></div><div class="sab56-breakgrid">
-<button type="button" onclick="sab56Drill(c=>sab56Status(c)==='pending_z')" style="--metric:#dc3535"><span>Pending Zimmedar</span><div class="sab58-value"><strong id="sc1">0</strong><small id="sab56pct_pending_z">—</small></div><div class="sab58-track" aria-hidden="true"></div></button><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='meeting')" style="--metric:#087f8c"><span>Meeting</span><div class="sab58-value"><strong id="sc10">0</strong><small id="sab56pct_meeting">—</small></div><div class="sab58-track" aria-hidden="true"></div></button><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='pending_o')" style="--metric:#089bb5"><span>Pending Office</span><div class="sab58-value"><strong id="sc3">0</strong><small id="sab56pct_pending_o">—</small></div><div class="sab58-track" aria-hidden="true"></div></button><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='ifta')" style="--metric:#9333b0"><span>Sent to Ifta</span><div class="sab58-value"><strong id="sc4">0</strong><small id="sab56pct_ifta">—</small></div><div class="sab58-track" aria-hidden="true"></div></button></div><button id="sab56Other" type="button" hidden onclick="sab56Drill(c=>!['closed','pending_z','meeting','pending_o','ifta'].includes(sab56Status(c)))">Other active: <b id="sab56OtherCount"></b></button></section>
+<button type="button" onclick="sab56Drill(c=>sab56Status(c)==='pending_z',{stat:'pending_z'})" style="--metric:#dc3535"><span>Pending Zimmedar</span><div class="sab58-value"><strong id="sc1">0</strong><small id="sab56pct_pending_z">—</small></div><div class="sab58-track" aria-hidden="true"></div></button><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='meeting',{stat:'meeting'})" style="--metric:#087f8c"><span>Meeting</span><div class="sab58-value"><strong id="sc10">0</strong><small id="sab56pct_meeting">—</small></div><div class="sab58-track" aria-hidden="true"></div></button><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='pending_o',{stat:'pending_o'})" style="--metric:#089bb5"><span>Pending Office</span><div class="sab58-value"><strong id="sc3">0</strong><small id="sab56pct_pending_o">—</small></div><div class="sab58-track" aria-hidden="true"></div></button><button type="button" onclick="sab56Drill(c=>sab56Status(c)==='ifta',{stat:'ifta'})" style="--metric:#9333b0"><span>Sent to Ifta</span><div class="sab58-value"><strong id="sc4">0</strong><small id="sab56pct_ifta">—</small></div><div class="sab58-track" aria-hidden="true"></div></button></div><button id="sab56Other" type="button" hidden onclick="sab56Drill(c=>!['closed','pending_z','meeting','pending_o','ifta'].includes(sab56Status(c)))">Other active: <b id="sab56OtherCount"></b></button></section>
     </div>
     <div class="cgrid sab56-guides">
       <div class="card orn cp" style="min-width:160px">
@@ -1912,7 +1857,6 @@ function _cleanC(o){
         </div>
       </div>
       <div class="case-actions">
-        <button class="btn bout" type="button" id="sabR66ClientRecoverBtn" hidden onclick="sabR66RecoverClients(this)">Recover Client Directory</button>
         <button class="btn bpri" onclick="saveCase()">💾 Save Case</button>
         <button class="btn bout" onclick="resetF._manual=true;resetF()">✕ Reset</button>
       </div>
@@ -1941,14 +1885,14 @@ function _cleanC(o){
         <div class="fi">
           <label style="display:flex;align-items:center;gap:6px">
             Date From
-            <select id="sDateType" onchange="doSrch()" style="font-size:.68rem;padding:1px 4px;border:1px solid var(--bor);border-radius:4px;color:var(--mt)">
+            <select id="sDateType" onchange="sabSearchDateChange()" style="font-size:.68rem;padding:1px 4px;border:1px solid var(--bor);border-radius:4px;color:var(--mt)">
               <option value="open">Opening</option>
               <option value="close">Closing</option>
             </select>
           </label>
-          <input type="date" id="sDF" onchange="doSrch()">
+          <input type="date" id="sDF" onchange="sabSearchDateChange()">
         </div>
-        <div class="fi"><label>Date To</label><input type="date" id="sDT" onchange="doSrch()"></div>
+        <div class="fi"><label>Date To</label><input type="date" id="sDT" onchange="sabSearchDateChange()"></div>
         <div class="fi"><label>⏰ Din se purana</label><input type="number" id="sOldDays" min="1" placeholder="e.g. 30, 101..." oninput="doSrchD()" style="border:1.5px solid #ffb74d"></div>
         <!-- Purana Location Filter — 2022/2023 mein show hoga -->
         <div id="oldLocFilters" style="display:none;grid-column:1/-1;background:#fffde7;border:1.5px dashed #ffe082;border-radius:8px;padding:10px;margin-top:4px">
@@ -3181,6 +3125,8 @@ function showReadStats(){
     st.error?'':'Remaining bulk-read budget: '+fmt(st.remaining),
     st.error?'':'Remaining single-document allowance: '+fmt(st.operationalRemaining)+' (total cap '+fmt(st.operationalLimit)+')',
     st.error?'':'Quota cooldown: '+(st.quotaCooldown?'Active':'Not active locally'),
+    '', 'Reads by operation:',
+    ...Object.entries((st.operations||[]).reduce((m,x)=>{const k=sabVaultReadLabel(x.label);m[k]=(m[k]||0)+x.n;return m;},{})).map(([k,n])=>k+': '+fmt(n)),
     '', 'This is a local estimate, not actual Firebase billing usage.',
     'Zero local reservations does not mean zero project reads.',
     'Project-wide usage: not available in this app.'
@@ -3190,13 +3136,32 @@ function showReadStats(){
 
 // ===== LOCAL CACHE — Firebase reads bachane ke liye =====
 // Per-user cache keys — admin ka cache restricted user ko na mile
+function sabCacheScopeSignature(){
+  if(!cu||!cu.id)return 'anon';
+  return JSON.stringify({uid:cu.authUid||cu.id, restrict:cu.dataRestrict||{}, accessModel:cu.accessModel||'', accessGroups:cu.accessGroups||[], readPerms:cu.accessModel==='v2'?{view:!!(cu.perms&&cu.perms.view),search:!!(cu.perms&&cu.perms.search),reports:!!(cu.perms&&cu.perms.reports)}:null, workspace:typeof window.sabV2WorkspaceId==='function'?window.sabV2WorkspaceId():'all', active:cu.active!==false,queryVersion:cu.accessModel==='v2'?'r15-region-alias-and-manual-refresh':'',serverSignature:cu._serverAccessSignature||'',owner:typeof isSuperAdmin==='function'&&isSuperAdmin()});
+}
 function _ckBase(){
-  // Separate cached cases whenever user or data scope changes.
-  if(!cu || !cu.id) return 'anon';
-  var scope=JSON.stringify({uid:cu.authUid||cu.id, restrict:cu.dataRestrict||{}, accessModel:cu.accessModel||'', accessGroups:cu.accessGroups||[], readPerms:cu.accessModel==='v2'?{view:!!(cu.perms&&cu.perms.view),search:!!(cu.perms&&cu.perms.search),reports:!!(cu.perms&&cu.perms.reports)}:null, workspace:typeof window.sabV2WorkspaceId==='function'?window.sabV2WorkspaceId():'all', active:cu.active!==false,queryVersion:cu.accessModel==='v2'?'r15-region-alias-and-manual-refresh':''});
+  if(!cu||!cu.id)return 'anon';
+  var scope=sabCacheScopeSignature();
   var hash=2166136261;
   for(var i=0;i<scope.length;i++){ hash^=scope.charCodeAt(i); hash=Math.imul(hash,16777619); }
   return String(cu.id).replace(/[^a-zA-Z0-9_-]/g,'_')+'_'+(hash>>>0).toString(36);
+}
+function sabAllCaseReadGroup(g){
+  return !!g&&g.region==='*'&&['states','divisions','districts','departments'].every(k=>g[k]==='*');
+}
+function sabHasAllCaseRead(){
+  if(!sabR41Authenticated())return false;
+  if(typeof isSuperAdmin==='function'&&isSuperAdmin())return true;
+  if(cu.accessModel!=='v2'||cu.active!==true||cu.deleted===true||typeof window.sabV2ActiveGroups!=='function')return false;
+  return window.sabV2ActiveGroups().some(sabAllCaseReadGroup);
+}
+function sabRecordAllCount(count){
+  if(sabHasAllCaseRead()&&Number.isSafeInteger(count)&&count>=0)try{sabSessionStore.setItem('sab_vault_full_known_count',String(count));}catch(e){}
+}
+function sabPreviousAllCount(){
+  if(!sabHasAllCaseRead())return 0;
+  try{const n=Number(sabSessionStore.getItem('sab_vault_full_known_count')||0);return Number.isSafeInteger(n)&&n>=0?n:0;}catch(e){return 0;}
 }
 function _ckData(){ return 'sab_cases_cache_' + _ckBase(); }
 function _ckTs(){ return 'sab_cases_ts_' + _ckBase(); }
@@ -3328,13 +3293,13 @@ var _CACHE_TTL = 45 * 24 * 60 * 60 * 1000; // preserve cached records; never aut
 // 3000 cases = 3000 reads, har refresh par. Free tier 50,000/din — 5 users
 // mein hi quota khatam.
 // AB: sirf wo docs jo pichli sync ke baad badle. Aam tor par 0-5 reads.
-var DELTA_MIN_GAP = 30 * 60 * 1000;   // 10 minutes between automatic incremental checks
+var DELTA_MIN_GAP = 30 * 60 * 1000;   // delta-check interval, NOT cache expiry
 var _lastDeltaAt = 0;
 var _deltaBroken = false;            // composite index na ho to dobara koshish mat karo
 function _ckSync(){ return 'sab_cases_sync_' + _ckBase(); }
-function _ckAutoCheck(){return sabP1Active()?'sab_p1_auto_'+sabP1Context.epoch:'sab_cases_auto_check_' + _ckBase();}
+function _ckAutoCheck(){return 'sab_cases_auto_check_' + _ckBase();}
 function _autoDeltaAfter12h(){
-  if(cu&&cu.accessModel==='v2'&&!(typeof isSuperAdmin==='function'&&isSuperAdmin()))return; // R15: no compound delta queries for staff
+  if(!sabHasAllCaseRead())return; // restricted scope cannot safely infer revoked case membership
   if(_caseLiveActive) return;  // active realtime listener already receives changes
   // Legacy name is retained because existing UI calls it.
   // A persistent per-user throttle prevents a new page refresh from re-querying
@@ -3373,15 +3338,16 @@ async function logDeletion(ids){
 async function _pruneDeletionLog(ids){return false; /* Disabled until server-side tombstone retention is migrated. */}
 
 // Deletion log padho aur cc/cache se hatao. Kharcha: 1 read.
-async function _applyDeletions(sinceISO,valid){
-  if(!db) return 0;
+async function _applyDeletions(sinceISO,valid,returnIds){
+  if(!db)return returnIds?[]:0;
   try{
     var snap = await db.collection('settings').doc('deletions').get({source:'server'});
-    if(valid&&!valid())return 0;
-    if(!snap.exists) return 0;
+    if(valid&&!valid())return returnIds?[]:0;
+    if(!snap.exists) return returnIds?[]:0;
     var ids = snap.data().ids || {};
     // R35: no automatic tombstone pruning; protects long-offline caches.
     var gone = Object.keys(ids); // immutable case IDs; no client-clock comparison
+    if(returnIds)return gone;
     if(!gone.length) return 0;
     var before = cc.length;
     gone.forEach(function(id){
@@ -3394,10 +3360,7 @@ async function _applyDeletions(sinceISO,valid){
 var _sabDeltaInFlight=false;
 async function deltaSync(force){
   if(!sabR41Authenticated() || !db || _sabDeltaInFlight || sabR31QuotaBlocked()) return 0;
-  if(cu.accessModel==='v2'&&!(typeof isSuperAdmin==='function'&&isSuperAdmin())){
-    if(force)return fullLoadCases();
-    return 0; // Scoped staff uses explicit bounded server snapshot refresh.
-  }
+  if(!sabHasAllCaseRead())return 0; // No unsafe scoped delta-only verification.
   if(_deltaBroken) return 0;
   var last = sabSessionStore.getItem(_ckSync()) || '';
   if(!last) return 0;                        // baseline nahi — full load hi chalega
@@ -3419,15 +3382,15 @@ async function deltaSync(force){
   try{
     var snap = await casesQuery().where('updatedAt','>=',last).get({source:'server'});
     if(!valid())return 0;
-    var removed = await _applyDeletions(last,valid);
+    const removedIds=new Set(await _applyDeletions(last,valid,true));
     if(!valid())return 0;
-    _caseLiveBadge('manual');   // 1 read — deleted cases
-    if((!snap || snap.empty) && !removed){
-      return 0;                                   // kuch nahi badla
-    }
+    _caseLiveBadge('manual');   // deletion log read; no full snapshot
     var changed = (snap && !snap.empty)
-      ? _applyRestriction(snap.docs.map(function(d){ return Object.assign({id:d.id}, d.data()); }))
+      ? _applyRestriction(snap.docs.map(function(d){ return Object.assign({id:d.id}, d.data()); })).filter(c=>!removedIds.has(c.id))
       : [];
+    const before=cc.length;
+    cc=cc.filter(c=>!removedIds.has(c.id));
+    var removed=before-cc.length;
     var n = removed;
     changed.forEach(function(o){
       var i = -1;
@@ -3436,23 +3399,28 @@ async function deltaSync(force){
       n++;
     });
     if(n){
-       _sortByCaseNoDesc(cc);
-       // Save the cursor with the exact snapshot, never as an independent disk update.
-       var mx = _maxUpdatedAt(changed);
-       var durable=await cacheSave(cc.slice(),false,mx&&mx>last?mx:last);
-       if(!valid())return 0;
-       if(typeof invalidateClientIndex==='function') invalidateClientIndex();
-       // Boundary aage badhao — server clock nahi, asli max updatedAt
-       if(durable && mx && mx > last) sabSessionStore.setItem(_ckSync(), mx);
+      _sortByCaseNoDesc(cc);
+      var mx = _maxUpdatedAt(changed);
+      var durable=await cacheSave(cc.slice(),false,mx&&mx>last?mx:last);
+      if(!valid())return 0;
+      if(typeof invalidateClientIndex==='function') invalidateClientIndex();
+      // Boundary aage badhao — server clock nahi, asli max updatedAt
+      if(durable && mx && mx > last) sabSessionStore.setItem(_ckSync(), mx);
       // Deletion-only sync must NOT advance the changed-document cursor:
       // client clock can be ahead of another user's updatedAt and lose changes.
       if(typeof _rerenderCurrent==='function') _rerenderCurrent();
-
+    }else{
+      await cacheSave(cc.slice(),false,last);
+    }
+    if(valid()){
+      sabRecordAllCount(cc.length);
+      sabR23HideNotice('sync');
     }
     return n;
   }catch(e){
     if(!valid())return 0;
     _caseLiveLastError=String(e&&e.code||'Updates unavailable');_caseLiveBadge('paused');
+    sabR23Notice('Incremental synchronization unavailable','Saved Cases retained; latest updates/deletions not verified ('+_caseLiveLastError+'). No automatic full download. If permission or index access is denied, review the existing Firebase Rules or index first.');
     // Region-restricted user pe where('region','in')+where('updatedAt','>') ko
     // composite index chahiye. Na ho to delta band, TTL par full resync chalega.
     if(e && (e.code==='failed-precondition' || /index/i.test(e.message||''))){
@@ -3531,7 +3499,7 @@ async function sabRetryCaseSync(){
   _caseLiveBadge('connecting');
   try{await db.enableNetwork();}catch(e){console.warn('Firebase reconnection:',e);}
   // If a listener failed due to permissions/indexes, explicitly retry once.
-  if(cu.accessModel==='v2'&&!(typeof isSuperAdmin==='function'&&isSuperAdmin())){
+  if(!sabHasAllCaseRead()){
     return window.sabR23ManualFullLoad();
   }
   try{if(!sabSessionStore.getItem(_ckSync()))return window.sabR23ManualFullLoad();}catch(e){}
@@ -3624,139 +3592,10 @@ function storageWorks(){
   try{ sabSessionStore.setItem('__t','1'); sabSessionStore.removeItem('__t'); return true; }
   catch(e){ return false; }
 }
-function idbOpen(){
-  if(!sabP1Active())return Promise.resolve(null);
-  return new Promise((resolve,reject)=>{
-    const req=indexedDB.open(sabP1DB,1);
-    let failed=false;
-    req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('snapshots'))req.result.createObjectStore('snapshots');};
-    req.onerror=()=>{failed=true;reject(req.error||Error('Trusted cache open failed'));};
-    req.onblocked=()=>{failed=true;reject(Error('Trusted cache is blocked; close old tabs.'));};
-    req.onsuccess=()=>{const d=req.result;if(failed){d.close();return;}d.onversionchange=()=>d.close();resolve(d);};
-  });
-}
-function sabP1Disk(ctx,mode,record){
-  return sabP1Locked(async()=>{
-    if(!sabP1Active(ctx))return null;
-    const d=await idbOpen();if(!d)return null;
-    try{
-      if(!sabP1Active(ctx))return null;
-      return await new Promise((resolve,reject)=>{
-        const tx=d.transaction('snapshots',mode==='get'?'readonly':'readwrite');
-        const s=tx.objectStore('snapshots'),k='sab_cases_cache_'+ctx.scope;
-        let result=null;
-        const r=mode==='get'?s.get(k):mode==='put'?s.put(record,k):s.delete(k);
-        r.onsuccess=()=>{result=r.result;};
-        tx.oncomplete=()=>resolve(mode==='get'?(result||null):true);
-        tx.onabort=tx.onerror=()=>reject(tx.error||Error('Trusted cache transaction failed'));
-      });
-    }finally{d.close();}
-  });
-}
-function sabP1AAD(ctx){return new TextEncoder().encode(JSON.stringify(['SAB-P1',ctx.uid,ctx.scope,ctx.epoch]));}
-function sabP1JsonSafe(v){
-  if(v===null||typeof v==='string'||typeof v==='boolean')return true;
-  if(typeof v==='number')return Number.isFinite(v);
-  if(Array.isArray(v))return v.every(sabP1JsonSafe);
-  if(typeof v==='object'&&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null))return Object.values(v).every(sabP1JsonSafe);
-  return false;
-}
-// R64: a local serialization failure must not revoke a verified trusted session.
-function sabR64EncodeCase(v){
-  if(v===undefined)return ['u'];
-  if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
-  if(Array.isArray(v))return ['a',v.map(sabR64EncodeCase)];
-  if(v&&typeof v==='object'&&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null))return ['o',Object.entries(v).map(([k,x])=>[k,sabR64EncodeCase(x)])];
-  throw Error('Unsupported case cache value');
-}
-function sabR64DecodeCase(v){
-  if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
-  if(!Array.isArray(v))throw Error('Invalid case cache value');
-  if(v[0]==='u'&&v.length===1)return undefined;
-  if(v[0]==='a'&&v.length===2&&Array.isArray(v[1]))return v[1].map(sabR64DecodeCase);
-  if(v[0]==='o'&&v.length===2&&Array.isArray(v[1])){
-    const seen=new Set();return Object.fromEntries(v[1].map(p=>{if(!Array.isArray(p)||p.length!==2||typeof p[0]!=='string'||seen.has(p[0]))throw Error('Invalid case cache object');seen.add(p[0]);return [p[0],sabR64DecodeCase(p[1])];}));
-  }
-  throw Error('Invalid case cache type');
-}
-function sabP1FullCursor(rows){return _maxUpdatedAt(rows)||(rows.length===0?'1970-01-01T00:00:00.000Z':'');}
-async function sabP1WriteSnapshot(ctx,rows,stamp,cursor){
-  if(!sabP1Active(ctx))return false;
-  const cursorMs=Date.parse(cursor);
-  if(!Number.isSafeInteger(stamp)||stamp<=0||!Number.isSafeInteger(cursorMs)||cursorMs<0||new Date(cursorMs).toISOString()!==cursor){
-    throw Error('Case snapshot has no exact ISO cursor or includes unsupported local data. RAM-only fallback.');
-  }
-  const iv=crypto.getRandomValues(new Uint8Array(12));
-  const plain=new TextEncoder().encode(JSON.stringify({codec:2,rows:sabR64EncodeCase(rows),stamp,cursorMs}));
-  const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:sabP1AAD(ctx)},ctx.key,plain);
-  return sabP1Disk(ctx,'put',{iv,encrypted});
-}
-async function sabP1ReadSnapshot(ctx){
-  const record=await sabP1Disk(ctx,'get');
-  if(!record||!sabP1Active(ctx))return null;
-  // Verify live case permission BEFORE decrypting the cached snapshot.
-  // One metered, server-only bounded query; no staff ever enters this branch.
-  try{await sabR64TrustedProbe(ctx,'cases');}
-  catch(e){
-    if(e&&e.code==='permission-denied')try{await sabP1PurgeOwned();}catch(cleanup){console.warn('Trusted cache cleanup pending:',cleanup);}
-    const denied=Object.assign(Error(String(e?.message||'Trusted cache authorization could not be verified')), {code:e?.code||'unavailable',sabP1AuthorizationError:true});
-    throw denied;
-  }
-  if(!sabP1Active(ctx))return null;
-  let saved;
-  try{
-    const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:record.iv,additionalData:sabP1AAD(ctx)},ctx.key,record.encrypted);
-    saved=JSON.parse(new TextDecoder().decode(plain));
-    if(saved.codec===2)saved.rows=sabR64DecodeCase(saved.rows);
-    else if(saved.codec!==undefined)throw Error('Unknown case cache version');
-    if(!Array.isArray(saved.rows)||!saved.rows.every(c=>c&&typeof c.id==='string')||!Number.isSafeInteger(saved.stamp)||saved.stamp<=0||!Number.isSafeInteger(saved.cursorMs)||saved.cursorMs<0||saved.cursorMs>8640000000000000)throw Error('Invalid trusted snapshot');
-  }catch(e){
-    console.warn('Trusted case snapshot invalid; not used.',e);
-    // Delete only the corrupt case record; preserve the verified session and Client record.
-    if(sabP1Active(ctx))await sabP1Disk(ctx,'delete');return null;
-  }
-  if(!sabP1Active(ctx))return null;
-  const cursor=new Date(saved.cursorMs).toISOString();
-  // Restore metadata only from the authenticated, decrypted atomic snapshot.
-  sabSessionStore.setItem(_ckTs(),String(saved.stamp));
-  sabSessionStore.setItem(_ckSync(),cursor);
-  _caseVolatileBaseline=cursor;
-  return saved.rows;
-}
-async function idbSet(key,val,fullSnapshot,nextCursor){
-  const rows=structuredClone(val);
-  sabR53CaseMemory.set(key,rows);
-  const ctx=sabP1Context;
-  if(!sabP1Active(ctx)||key!=='sab_cases_cache_'+ctx.scope)return true;
-  const stamp=fullSnapshot===true?Date.now():Number(sabSessionStore.getItem(_ckTs())||0);
-  const cursor=fullSnapshot===true?sabP1FullCursor(rows):(nextCursor||sabSessionStore.getItem(_ckSync())||'');
-  // Queue in call order; a late encrypt cannot overwrite an earlier queued write out of order.
-  const task=sabP1WriteQueue.then(()=>sabP1WriteSnapshot(ctx,rows,stamp,cursor));
-  sabP1WriteQueue=task.catch(()=>{});
-  try{await task;window.sabR64CacheWriteError=false;}
-  catch(e){
-    console.warn('Trusted cache write failed; continuing RAM-only.',e);
-    // Keep the last atomic snapshot and its cursor. A subsequent delta can catch up.
-    // Do not wipe the separate Client snapshot or the trusted marker for a local write error.
-    window.sabR64CacheWriteError=true;
-    if(typeof toast==='function')toast('Case cache write failed — current data in RAM; keep this tab open');
-  }
-  return true; // RAM cache still succeeded; original in-session behavior preserved.
-}
-async function idbGet(key){
-  if(sabR53CaseMemory.has(key))return structuredClone(sabR53CaseMemory.get(key));
-  const ctx=sabP1Context;
-  if(!sabP1Active(ctx)||key!=='sab_cases_cache_'+ctx.scope)return null;
-  const rows=await sabP1ReadSnapshot(ctx);
-  if(!sabP1Active(ctx)||!Array.isArray(rows))return null;
-  sabR53CaseMemory.set(key,structuredClone(rows));return rows;
-}
-async function idbDel(key){
-  sabR53CaseMemory.delete(key);
-  const ctx=sabP1Context;
-  if(sabP1Active(ctx)&&key==='sab_cases_cache_'+ctx.scope)await sabP1Disk(ctx,'delete');
-  return true;
-}
+function idbOpen(){return Promise.resolve(null);}
+function idbSet(key,val){sabR53CaseMemory.set(key,structuredClone(val));return Promise.resolve(true);}
+function idbGet(key){return Promise.resolve(sabR53CaseMemory.has(key)?structuredClone(sabR53CaseMemory.get(key)):null);}
+function idbDel(key){sabR53CaseMemory.delete(key);return Promise.resolve(true);}
 // Cases IndexedDB mein rakhe jaate hain (object ke tor par — JSON.stringify ki
 // zaroorat nahi, structured clone khud handle karta hai aur tezi se hota hai).
 var _cacheMem = null, _cacheMemKey = null; // scoped session copy
@@ -3786,10 +3625,33 @@ async function sabR23CompressedRead(key){
     return Array.isArray(parsed)?parsed:null;
   }catch(e){console.warn('Compressed local case cache not readable:',e&&e.message||e);return null;}
 }
-function cacheLoadAsync(){
+async function cacheLoadAsync(){
+  const expected=cu,scope=_ckBase();
+  if(!Number(sabSessionStore.getItem(_ckTs())||0)){
+    const disk=await sabVaultRead('cases');
+    if(cu!==expected||_ckBase()!==scope)return null;
+    if(disk){
+      // No fixed age expiry for accounts with verified all-case read scope.
+      // Restricted scopes still require a current membership check: a case may move
+      // outside the grant and cannot be discovered by a filtered updatedAt query.
+      const restricted=!sabHasAllCaseRead(),age=Date.now()-disk.fullAt;
+      if(restricted&&(age<0||age>30*60*1000)){
+        window._sabVaultStaffExpired=true;return null;
+      }
+      const rows=_applyRestriction(disk.rows);
+      if(rows.length!==disk.rows.length){window._sabVaultStaffExpired=true;return null;}
+      sabRecordAllCount(rows.length);
+      sabSessionStore.setItem(_ckTs(),String(disk.fullAt));
+      if(disk.cursor)sabSessionStore.setItem(_ckSync(),disk.cursor);
+      if(disk.checkedAt)sabSessionStore.setItem(_ckAutoCheck(),String(disk.checkedAt));
+      _caseVolatileBaseline=disk.cursor||'';
+      _cacheMem=rows;_cacheMemKey=_ckData();await idbSet(_ckData(),rows);
+      window._sabVaultStaffExpired=false;return rows;
+    }
+  }
   // Keep old snapshots instead of repeating a large full-collection download.
   // On a stale cache, owner delta refreshes only changed docs; staff can manually refresh.
-  try{if(!sabP1Active()&&!Number(sabSessionStore.getItem(_ckTs())||0))return Promise.resolve(null);}catch(e){return Promise.resolve(null);}
+  try{if(!Number(sabSessionStore.getItem(_ckTs())||0))return Promise.resolve(null);}catch(e){return Promise.resolve(null);}
   var key=_ckData(), tsKey=_ckTs(), session=cu;
   return idbGet(key).then(async function(arr){
     if(!Array.isArray(arr))arr=await sabR23CompressedRead(key);
@@ -3804,7 +3666,7 @@ function cacheLoadAsync(){
       return arr;
     }
     return null;
-  }).catch(function(e){if(e&&e.sabP1AuthorizationError)throw e;console.warn('Trusted cache read failed:',e);return null;});
+  }).catch(function(){return null;});
 }
 function cacheLoad(){
   // Sync version — sirf is session ki memory copy (startListener async wala use karta hai)
@@ -3822,7 +3684,7 @@ function cacheLoad(){
 // Full load ke baad delta ka baseline set karo
 function _markSynced(cases){
   try{
-    var mx = sabP1Active()?sabP1FullCursor(cases):_maxUpdatedAt(cases);
+    var mx = _maxUpdatedAt(cases);
     if(mx)sabSessionStore.setItem(_ckSync(),mx);else sabSessionStore.removeItem(_ckSync());
     _lastDeltaAt = Date.now();
   }catch(e){}
@@ -3830,16 +3692,26 @@ function _markSynced(cases){
 var _cacheHealthy = null;  // null=abhi pata nahi, true=chal raha, false=fail
 function cacheSave(cases, fullSnapshot, nextCursor){
   if(!cu)return Promise.resolve(false);
-  var pending=sabR35CacheSaveImpl(cases,fullSnapshot,nextCursor);
+  var requestUser=cu,requestScope=_ckBase();
+  var pending=sabR35CacheSaveImpl(cases,fullSnapshot).then(async ok=>{
+    if(!ok||cu!==requestUser||_ckBase()!==requestScope)return false;
+    const fullAt=fullSnapshot===true?Date.now():Number(sabSessionStore.getItem(_ckTs())||0);
+    if(fullSnapshot===true)sabSessionStore.setItem(_ckTs(),String(fullAt));
+    const cursor=fullSnapshot===true?_maxUpdatedAt(cases)||'':nextCursor||sabSessionStore.getItem(_ckSync())||'';
+    const checkedAt=fullSnapshot===true?Date.now():Number(sabSessionStore.getItem(_ckAutoCheck())||0);
+    if(fullSnapshot===true)sabSessionStore.setItem(_ckAutoCheck(),String(checkedAt));
+    if(fullAt)await sabVaultWrite('cases',_applyRestriction(cases),{fullAt,cursor,checkedAt});
+    return cu===requestUser&&_ckBase()===requestScope;
+  });
   sabR35CacheWrites.add(pending);pending.then(()=>sabR35CacheWrites.delete(pending),()=>sabR35CacheWrites.delete(pending));return pending;
 }
-function sabR35CacheSaveImpl(cases, fullSnapshot, nextCursor){
+function sabR35CacheSaveImpl(cases, fullSnapshot){
   var key=_ckData(), tsKey=_ckTs();
   if(fullSnapshot!==true && (!window._ccLoaded || window._sabVerifiedCaseScope!==_ckBase()))return Promise.resolve(false);
   _cacheMem = cases; _cacheMemKey=key;
   // Purana sabSessionStore cache mojood ho to hata do (5 MB ghair-zaroori ghera hai)
   try{ sabSessionStore.removeItem(key); }catch(e){}
-  return idbSet(key, cases, fullSnapshot, nextCursor).then(async function(ok){
+  return idbSet(key, cases).then(async function(ok){
     if(ok){
       try{sabSessionStore.removeItem(key+'_r23_gzip');}catch(e){}
       // _ckTs is FULL-SNAPSHOT age, not last local edit/delta write.
@@ -4094,13 +3966,13 @@ function startListener(){
   // CACHE CHECK: Agar fresh cache hai to Firebase se mat poocho.
   // IndexedDB async hai, is liye pehle async try karo.
   var startupUser=cu,startupScope=_ckBase();
-  if(window._sabVerifiedCaseScope!==startupScope){window._ccLoaded=false;cc=[];_caseVolatileBaseline='';}
+  if(window._sabVerifiedCaseScope!==startupScope){sabR13ClearCasesFailure();window._ccLoaded=false;cc=[];_caseVolatileBaseline='';}
   cacheLoadAsync().then(function(_idbCached){
     if(cu!==startupUser||_ckBase()!==startupScope)return;
     if(Array.isArray(_idbCached)){
       sabR13ClearCasesFailure();
       _processCasesRaw(_idbCached);
-      if(window._sabR23StaleCaseCache)sabR23Notice('Showing cached Cases','Your last complete snapshot is older than 45 days. This prevents an automatic costly download; refresh deliberately if full reconciliation is required.');
+      sabR23HideNotice();
       setTimeout(_autoDeltaAfter12h, 1500);
       return;
     }
@@ -4108,7 +3980,6 @@ function startListener(){
   }).catch(function(e){
     console.warn('startListener cache:',e);
     if(cu!==startupUser||_ckBase()!==startupScope)return;
-    if(e&&e.sabP1AuthorizationError){sabR13ShowCasesFailure(e);return 0;}
     return _startListenerNetwork();
   }).finally(function(){ _slRunning=false; });
 }
@@ -4120,13 +3991,31 @@ function sabR23AutoFetchKey(){
   var u=cu&&(cu.authUid||cu.id)||'anon';
   return 'sab_r30_full_cases_autostart_'+String(u).replace(/[^a-zA-Z0-9_-]/g,'_')+'_'+_ckBase();
 }
+function sabR23HideNotice(kind){
+  var box=document.getElementById('sabR23ReadNotice');
+  if(!box||(kind&&box.dataset.kind!==kind))return;
+  box.hidden=true;delete box.dataset.kind;
+}
 function sabR23Notice(title,message){
   var box=document.getElementById('sabR23ReadNotice');
   if(!box)return;
-  box.hidden=false;
+  // Routine work is silent; reserve alerts for genuine issues or missing access.
+  if(['Saved Cases restored','Cached restricted-scope snapshot','Incremental synchronization complete','Checking selected staff access','Manual Firebase read requested'].includes(title)){sabR23HideNotice();return;}
+  if(_sabCasesReadFailure){sabR23HideNotice();return;} // one load-error panel, not two
+  var notices={
+    'Incremental synchronization unavailable':['Updates unavailable','Showing saved cases. Latest updates could not be checked.','sync'],
+    'Incremental sync paused':['Updates unavailable','Showing saved cases. Please contact the administrator.','sync'],
+    'Read protection active':['Refresh unavailable','Please try again later. Saved cases are not removed.','limit'],
+    'Firestore heavy-read protection':['Read limit reached','Please try again after the local read limit resets.','limit'],
+    'Firebase daily limit reached':['Daily read limit reached','Please try again after the Firebase limit resets.','limit'],
+    'Case viewing not assigned':['Case viewing unavailable','Your account does not have permission to view cases.','access']
+  };
+  var item=notices[title]||['Cases need attention','Please try again later or contact the administrator.','other'];
+  console.warn(title,message);
   var h=document.getElementById('sabR23ReadTitle'),t=document.getElementById('sabR23ReadText');
-  if(h)h.textContent=title;
-  if(t)t.textContent=message;
+  if(h)h.textContent=item[0];
+  if(t)t.textContent=item[1];
+  box.dataset.kind=item[2];box.hidden=false;
 }
 function sabR23TryAutoFull(){
   if(!sabR41Authenticated()||sabR31QuotaBlocked())return false;
@@ -4138,9 +4027,8 @@ function sabR23TryAutoFull(){
 window.sabR23ManualFullLoad=function(){
   if(!sabR41Authenticated()||!db)return;
   if(_fullLoadInFlight)return _fullLoadInFlight;
-  if(!sabR31QuotaBlocked()&&!sabR64Preflight())return Promise.resolve(0);
   var v2Scoped=!!(cu&&cu.accessModel==='v2'&&!(typeof isSuperAdmin==='function'&&isSuperAdmin()));
-  if(!confirm('Reload permitted Cases from Firebase? This may use many reads. Continue only if necessary.'))return;
+  if(!confirm('Reload all cases you have access to? This may use thousands of Firebase reads. Select Cancel to keep your saved cases.'))return;
   const detail=document.getElementById('sabCasesLoadDetail');if(detail)detail.textContent='Checking your permitted cases with Firebase…';
   _sabR23ColdAttemptedThisSession.add(sabR23AutoFetchKey());
   try{sabSessionStore.setItem(sabR23AutoFetchKey(),String(Date.now()));}catch(e){}
@@ -4157,8 +4045,10 @@ function _startListenerNetwork(){
     setTimeout(_autoDeltaAfter12h, 1500);
     return;
   }
+  if(window._sabVaultStaffExpired){sabR13ShowCasesFailure({code:'local-read-cooldown',message:'Staff snapshot has expired or its permissions differ. Use Retry reading permitted cases for a deliberate authorized refresh.'});return;}
   if(sabR31QuotaBlocked()){sabR13ShowCasesFailure({code:'resource-exhausted',message:'Quota cooldown active. No automatic full download sent.'});return;}
-  if(!sabR64Preflight())return;
+  if(!sabVaultContext('cases')){sabR13ShowCasesFailure({code:'local-read-cooldown',message:'Encrypted cache unavailable or locked. Automatic full download stopped to prevent repeat reads; sign in with your password or use Retry once for RAM-only viewing.'});return;}
+  try{const attempted=Number(sabSessionStore.getItem(sabVaultFullAttemptKey())||0);if(attempted&&Date.now()-attempted<86400000){sabR13ShowCasesFailure({code:'local-read-cooldown',message:'A full download was already attempted for this account/scope in the last 24 hours. No repeat automatic download; use deliberate Retry if necessary.'});return;}}catch(e){sabR13ShowCasesFailure({code:'local-read-budget',message:'Local read safety counter unavailable. No automatic download.'});return;}
   if(sabR23TryAutoFull())return fullLoadCases();
   if(!window._ccLoaded)sabR13ShowCasesFailure({code:'local-read-cooldown',message:'No complete local snapshot. Automatic full reload is paused to avoid repeat reads. Use Retry once when needed.'});
 }
@@ -4177,22 +4067,15 @@ function sabR13ShowCasesFailure(err){
   if(!alertBox||!detail)return;
   alertBox.hidden=false;
   var code=_sabCasesReadFailure.code;
-  // Avoid duplicate banners after an explicit restricted-case retry.
-  if(code!=='resource-exhausted'){
-    var staleNotice=document.getElementById('sabR23ReadNotice');
-    if(staleNotice)staleNotice.hidden=true;
-  }
-  var hint=code==='resource-exhausted'?'Firestore daily quota may be exhausted. Do not retry repeatedly; await the quota reset.':
-    code==='permission-denied'?'Your Firestore Rules rejected a scoped Staff query. Check the published Rules and all selected Region, State, Division, District and Department permissions. Case counts are unavailable; no records were removed.':
-    code==='failed-precondition'?'The scoped query requires a Firestore composite index; use Create required Firestore index below.':
-    code==='local-read-budget'?'The local download limit has been reached; this is not a confirmed server quota error.':
-    code==='local-read-cooldown'?'The application paused repeated reads locally; this is not a Firebase outage.':
-    code==='unavailable'?'The case server is currently unreachable.':'The case read did not complete.';
-  // A real failed-precondition is a server-requested composite index. It
-  // cannot be installed by a locally opened HTML without Firebase admin access.
-  // Surface Firebase's exact create-index URL as a real link, never just text.
-  var readableError=_sabCasesReadFailure.message.replace(/https:\/\/console\.firebase\.google\.com\/[^\s<>\"']+/g,'(use the Create required index link below)');
-  detail.textContent=hint+' No records were deleted. Counts showing zero are NOT verified. Error: '+code+' — '+readableError;
+  sabR23HideNotice(); // only one error message
+  var hint=code==='resource-exhausted'?'Daily Firebase read limit reached. Please try again after it resets.':
+    code==='permission-denied'?'Cases could not be accessed. Please contact the administrator.':
+    code==='failed-precondition'?'Cases could not load. An administrator needs to complete the database setup.':
+    code==='local-read-budget'?'Local read limit reached. Please try again after it resets.':
+    code==='local-read-cooldown'?'Case loading is paused to avoid repeated downloads. Please retry only if needed.':
+    code==='unavailable'?'Could not connect to the case server. Please check your connection and retry.':'Cases could not load. Please try again later.';
+  console.warn('Case read failed:',_sabCasesReadFailure.code,_sabCasesReadFailure.message);
+  detail.textContent=hint;
   document.body.classList.add('sab-r14-cases-unverified');
   // Empty case cache following a query failure must never be presented as
   // confirmed zero. Dashboard figures are unknown until the server succeeds.
@@ -4202,52 +4085,21 @@ function sabR13ShowCasesFailure(err){
   if(tbody && (!cc||!cc.length)){
     var row=document.createElement('tr'),cell=document.createElement('td');
     cell.colSpan=8;cell.style.cssText='text-align:center;padding:24px;color:#8a4b08;font-weight:700';
-    cell.textContent=code==='failed-precondition'?'Cases could not load. Create the required index and retry.':
-      code==='permission-denied'?'Cases could not load: Firebase Rules denied a scoped query. Check assigned location and department permissions.':
-      code==='resource-exhausted'?'Firebase quota exceeded; wait for reset.':
-      'Cases could not be verified. Please retry later.';
+    cell.textContent='Cases unavailable.';
     row.appendChild(cell);tbody.replaceChildren(row);
   }
   var action=document.getElementById('sabCasesIndexAction');
   if(!action){action=document.createElement('div');action.id='sabCasesIndexAction';alertBox.appendChild(action);}
   action.textContent='';
-  sabR64RenderRecovery(action);
   if(code==='failed-precondition'){
     var m=(_sabCasesReadFailure.message||'').match(/https:\/\/console\.firebase\.google\.com\/[^\s<>"']+/);
     if(m){var link=document.createElement('a');link.href=m[0];link.target='_blank';link.rel='noopener noreferrer';link.textContent='🔧 Create required Firestore index';action.appendChild(link);}
-    var note=document.createElement('span');note.textContent='Index banne ke baad Firebase me Enabled status ka intezar karein, phir Retry reading permitted cases dabayein.';action.appendChild(note);
+    var note=document.createElement('span');note.textContent='After the index is enabled, retry loading cases.';action.appendChild(note);
   }
-}
-function sabR64RenderRecovery(host){
-  if(!host||!sabR41Authenticated()||!isSuperAdmin())return;
-  const note=document.createElement('span');note.textContent=sabP1Active()?'Trusted device: ON (encrypted cache).':'Trusted device: OFF — no persistent case snapshot is available in this session.';host.appendChild(note);
-  if(sabP1Supported()&&sabMissingCaseSnapshot()&&!sabR31QuotaBlocked()){
-    const st=sabR33ReadStatus();
-    if(!sabR65RecoveryUsed()&&Number.isFinite(st.remaining)&&st.remaining<sabR64FullNeed()){
-      const b=document.createElement('button');b.type='button';b.className='btn bpri bsm';b.textContent='Recover Cases Now (+5,000 local reads)';
-      b.onclick=async()=>{b.disabled=true;try{const n=await sabR65Recover();note.textContent=window._ccLoaded?'Recovery completed: '+n+' cases loaded. Check Trusted cache status.':'Recovery not completed. Check the displayed error before retrying.';if(sabR65RecoveryUsed())b.remove();}catch(e){note.textContent='Recovery stopped: '+String(e.message||e.code||'error');}finally{b.disabled=false;}};host.appendChild(b);
-    }
-  }
-  if(!sabP1Active()&&sabP1Supported()){
-    const b=document.createElement('button');b.type='button';b.className='btn bout bsm';b.textContent='Enable Trusted device';
-    b.onclick=async()=>{b.disabled=true;try{await sabR64EnableTrusted();note.textContent=sabP1Active()?'Trusted device: ON — next successful complete download will be encrypted.':'Trusted device could not be enabled.';if(sabP1Active())b.remove();}catch(e){note.textContent='Trusted device not enabled: '+String(e.message||e.code||'error');}finally{b.disabled=false;}};host.appendChild(b);
-  }
-}
-async function sabR64EnableTrusted(){
-  if(!sabR41Authenticated()||!isSuperAdmin()||!sabP1Supported())throw sabR41AuthError();
-  if(sabP1Active())return true;
-  if(!confirm('Enable encrypted Trusted device cache for this verified Super Admin session? Use only your private computer. Existing trusted cache for this browser will be cleared. No full download will start automatically.'))return false;
-  const profile=cu,scope=_ckBase(),uid=firebase.auth().currentUser.uid;
-  if(_fullLoadInFlight||_slRunning||window._savingCase)throw Error('A case operation is running; finish it before enabling trusted mode.');
-  const ticket=await sabP1FreshReset(true);
-  if(cu!==profile||_ckBase()!==scope||firebase.auth().currentUser?.uid!==uid||!sabR41Authenticated()||!isSuperAdmin())throw sabR41AuthError();
-  if(!await sabP1Bind(profile,false,ticket))throw Error('Trusted authorization could not be bound.');
-  // Only a complete verified in-memory snapshot with its existing cursor is eligible.
-  if(window._ccLoaded&&window._sabVerifiedCaseScope===scope&&Array.isArray(cc)&&sabSessionStore.getItem(_ckSync()))await cacheSave(cc.slice(),false,sabSessionStore.getItem(_ckSync()));
-  return sabP1Active();
 }
 function sabR13ClearCasesFailure(){
   _sabCasesReadFailure=null;
+  sabR23HideNotice();
   document.body.classList.remove('sab-r14-cases-unverified');
   var el=document.getElementById('sabCasesLoadAlert');if(el)el.hidden=true;
 }
@@ -4277,16 +4129,6 @@ function sabR29ReadHistory(){
   var now=Date.now(),list=[],accountKey=sabR29FullReadKey();
   try{list=JSON.parse(sabSessionStore.getItem(accountKey)||'[]');}catch(e){}
   if(!Array.isArray(list))list=[];
-  // Keep the existing per-account RAM identity, even if trusted disk mode is later disabled.
-  if(sabP1Active()){
-    try{
-      const saved=JSON.parse(sabSessionStore.getItem('sab_p1_history_'+sabP1Context.epoch)||'[]');
-      for(const x of saved){
-        const r={at:x[0],size:x[1],accountKey,scope:_ckBase()};
-        if(!list.some(k=>k.at===r.at&&k.scope===r.scope))list.push(r);
-      }
-    }catch(e){}
-  }
   var kept=list.filter(function(it){return it&&Number.isFinite(it.at)&&it.at>now-86400000&&it.at<=now+60000;});
   // In-memory mirror also works when sabSessionStore is disabled.
   _r29FullReadsThisSession.forEach(function(it){
@@ -4299,7 +4141,6 @@ function sabR29RecordFullRead(size){
   var record={at:Date.now(),accountKey:sabR29FullReadKey(),scope:_ckBase(),size:Math.max(0,Number(size)||0)};
   history.push(record);_r29FullReadsThisSession.push(record);
   try{sabSessionStore.setItem(sabR29FullReadKey(),JSON.stringify(history));}catch(e){}
-  if(sabP1Active())try{sabSessionStore.setItem('sab_p1_history_'+sabP1Context.epoch,JSON.stringify(history.map(x=>[x.at,Math.ceil(x.size)])));}catch(e){}
   return record;
 }
 function sabR29HeavyReadAllowed(){
@@ -4340,62 +4181,7 @@ function sabR29FullReadStatus(){
 window.sabR29ReadProtectionStatus=sabR29FullReadStatus;
 // R31: shared browser cooldown for quota errors and per-scope full snapshots.
 // R33 — local rolling 24-hour heavy-read budget, shared across app accounts on this origin.
-var SAB_R33_READ_BUDGET=18000;
-// R65: one explicitly approved local recovery window per rolling 24 hours.
-// Never clear the ledger; never bypass server quota, auth or Firestore Rules.
-const SAB_R65_RECOVERY_KEY='sab_r65_recovery_at', SAB_R65_EXTRA=5000;
-function sabR65RecoveryAt(){return Number(sabSessionStore.getItem(SAB_R65_RECOVERY_KEY)||0);}
-function sabR65RecoveryUsed(){const t=sabR65RecoveryAt();return t>0&&Date.now()-t<86400000;}
-// R66: bounded additional client recovery; retain all previous reservations.
-const SAB_R66_CLIENT_EXTRA=3000, SAB_R66_CLIENT_KEY='sab_r66_client_recovery_at';
-function sabR66ClientRecoveryUsed(){const t=Number(sabSessionStore.getItem(SAB_R66_CLIENT_KEY)||0);return t>0&&Date.now()-t<86400000;}
-function sabR65Limit(){return SAB_R33_READ_BUDGET+(sabP1Active()?((sabR65RecoveryUsed()?SAB_R65_EXTRA:0)+(sabR66ClientRecoveryUsed()?SAB_R66_CLIENT_EXTRA:0)):0);}
-async function sabR66RecoverClients(btn){
- if(!sabR41Authenticated()||!isSuperAdmin()||window._savingCase)return;
- btn.disabled=true;try{
-   if(!sabP1Active()&&!await sabR64EnableTrusted())return;
-   if(!await window.loadClients(true))throw Error(_clientLoadState?.error||'Client directory not verified');
-   sabR25SaveNotice('Client directory verified. Click Save Case. Draft retained.',false);
- }catch(e){sabR25SaveNotice(String(e.message||e),true);}finally{btn.disabled=false;}
-}
-setInterval(()=>{const b=document.getElementById('sabR66ClientRecoverBtn');if(b){b.hidden=!(sabR41Authenticated()&&isSuperAdmin()&&((sabR33ReadStatus().remaining||0)<sabR66ClientNeed(_clients.length)||/local read budget/i.test(_clientLoadState?.error||'')));}},1000);
-function sabR66ClientNeed(known){return Math.max(1200,Math.ceil(Math.max(0,Number(known)||0)*1.1)+2);}
-async function sabR66ClientPreflight(known,interactive){
- const need=sabR66ClientNeed(known), st=sabR33ReadStatus();
- if(sabR31QuotaBlocked())throw sabR62QuotaPauseError();
- if(st.remaining>=need)return true;
- const ctx=sabP1Context;
- const fail=()=>Object.assign(Error('Client directory needs about '+need+' local reads; '+(sabR33ReadStatus().remaining||0)+' remain. No directory query sent. Keep draft open. Use Recover Client Directory if available.'),{code:'local-read-budget'});
- if(!interactive||!sabP1Active(ctx)||sabR66ClientRecoveryUsed()||!Number.isFinite(st.remaining)||sabR65Limit()+SAB_R66_CLIENT_EXTRA-st.estimatedReservedOrDownloaded<need)throw fail();
- if(!confirm('Client verification needs a complete directory. Check Firebase Console current quota first. Approve up to 3,000 additional LOCAL reads for this trusted Super Admin browser, once per rolling 24 hours? Existing usage is not reset. Case and duplicate checks remain active.'))throw fail();
- await sabR34Locked(()=>{
-   if(!sabP1Active(ctx)||sabR31QuotaBlocked())throw sabR41AuthError();
-   const now=sabR33ReadStatus();
-   if(now.remaining>=need)return;
-   if(sabR66ClientRecoveryUsed()||!Number.isFinite(now.estimatedReservedOrDownloaded)||sabR65Limit()+SAB_R66_CLIENT_EXTRA-now.estimatedReservedOrDownloaded<need)throw fail();
-   sabSessionStore.setItem(SAB_R66_CLIENT_KEY,String(Date.now()));
- },true);
- if(!sabP1Active(ctx)||sabR33ReadStatus().remaining<need)throw fail();
- return true;
-}
-async function sabR65Recover(){
-  if(!sabR41Authenticated()||!isSuperAdmin()||!sabP1Supported()||!sabMissingCaseSnapshot()||sabR31QuotaBlocked()||_fullLoadInFlight||_slRunning||window._savingCase)throw Error('Recovery unavailable for this session.');
-  if(sabR65RecoveryUsed())throw Error('Recovery already approved within the last 24 hours.');
-  if(!confirm('Confirm that Firebase Console current quota shows enough reads for a complete download (about 4,000 plus safety margin). Approve up to 5,000 additional LOCAL reads for 24 hours, once per browser, on this private trusted device? The Firebase quota and all existing reservations remain unchanged.'))return 0;
-  if(!sabP1Active()&&!await sabR64EnableTrusted())return 0;
-  const ctx=sabP1Context;
-  if(sabR31FullCooldown(_ckBase(),true))throw Error("Recent full-load attempt: retry recovery after 30 seconds.");
-  if(!sabP1Active(ctx)||!sabMissingCaseSnapshot()||sabR31QuotaBlocked()||_fullLoadInFlight||_slRunning||window._savingCase)throw Error('Recovery conditions changed; no download sent.');
-  await sabR34Locked(()=>{
-    if(!sabP1Active(ctx)||sabR65RecoveryUsed()||sabR31QuotaBlocked()||_fullLoadInFlight||!sabMissingCaseSnapshot())throw Error('Recovery no longer available.');
-    const st=sabR33ReadStatus(),need=sabR64FullNeed();
-    if(!Number.isFinite(st.estimatedReservedOrDownloaded)||SAB_R33_READ_BUDGET+SAB_R65_EXTRA-st.estimatedReservedOrDownloaded<need)throw Error('Even the bounded recovery budget cannot fit a complete snapshot. No download sent.');
-    sabSessionStore.setItem(SAB_R65_RECOVERY_KEY,String(Date.now()));
-  },true);
-  if(!sabP1Active(ctx))throw sabR41AuthError();
-  // The normal manual path still enforces scoped queries, quota cooldown and full-load protection.
-  return fullLoadCases(true);
-}
+var SAB_R33_READ_BUDGET=25000;
 // R43: bounded operational reserve, never available to bulk queries.
 var SAB_R43_OPERATIONAL_RESERVE=500;
 // R44: notification lookups may use only the first 200 of the existing operational reserve.
@@ -4408,21 +4194,21 @@ function sabR33ReadLedger(){
 }
 function sabR33StoreLedger(a){sabSessionStore.setItem(SAB_R33_READ_KEY,JSON.stringify(a));}
 function sabR33ReadStatus(){
-  try{var rows=sabR33ReadLedger(),used=rows.reduce((n,x)=>n+x.n,0);return {localRolling24hBudget:SAB_R33_READ_BUDGET,effectiveLocalBudget:sabR65Limit(),recoveryActive:sabR65Limit()>SAB_R33_READ_BUDGET,estimatedReservedOrDownloaded:used,remaining:Math.max(0,sabR65Limit()-used),operationalLimit:sabR65Limit()+SAB_R43_OPERATIONAL_RESERVE,operationalRemaining:Math.max(0,sabR65Limit()+SAB_R43_OPERATIONAL_RESERVE-used),quotaCooldown:sabR31QuotaBlocked(),scope:'This browser origin only; not Firebase project usage',operations:rows.map(({label,n,at})=>({label,n,at}))};}
+  try{var rows=sabR33ReadLedger(),used=rows.reduce((n,x)=>n+x.n,0);return {localRolling24hBudget:SAB_R33_READ_BUDGET,estimatedReservedOrDownloaded:used,remaining:Math.max(0,SAB_R33_READ_BUDGET-used),operationalLimit:SAB_R33_READ_BUDGET+SAB_R43_OPERATIONAL_RESERVE,operationalRemaining:Math.max(0,SAB_R33_READ_BUDGET+SAB_R43_OPERATIONAL_RESERVE-used),quotaCooldown:sabR31QuotaBlocked(),scope:'This browser origin only; not Firebase project usage',operations:rows.map(({label,n,at})=>({label,n,at}))};}
   catch(e){return {error:e.message,scope:'Heavy reads paused until local storage is available'};}
 }
 window.sabReadBudgetStatus=sabR33ReadStatus;
-window.sabR35Diagnostics=function(){return {version:"R47",budget:sabR33ReadStatus(),cache:window.sabCacheDiagnostics?window.sabCacheDiagnostics():null,sharedDevice:isSharedDevice(),serverReadsByDiagnostic:0};};
+window.sabR35Diagnostics=function(){return {version:"R47",budget:sabR33ReadStatus(),cache:window.sabCacheDiagnostics?window.sabCacheDiagnostics():null,encryptedCache:window.sabVaultDiagnostics(),sharedDevice:isSharedDevice(),serverReadsByDiagnostic:0};};
 function sabR33Reserve(n,label){
   if(sabR31QuotaBlocked())throw sabR62QuotaPauseError();
   var rows=sabR33ReadLedger(),used=rows.reduce((a,x)=>a+x.n,0);
   n=Math.ceil(n);
   // Only metered single-document operations can use this limited reserve.
   // No bulk query, ledger reset, or actual Firebase quota bypass.
-  var essential=n===1&&['Document read','Transaction read','Routine case save','Case number verification','Trusted cache authorization'].includes(label);
+  var essential=n===1&&['Document read','Transaction read','Routine case save','Case number verification'].includes(label);
   var noticeLookup=(label==='Notification active-user page' && n>=1 && n<=25)||(label==='Notification canonical profile' && n===1);
   var userLookup=(label==='Owner directory page'&&n<=25)||(label==='Owner access probe'&&n===1);
-  var limit=sabR65Limit()+(essential?SAB_R43_OPERATIONAL_RESERVE:userLookup?400:noticeLookup?SAB_R44_NOTIFICATION_RESERVE:0);
+  var limit=SAB_R33_READ_BUDGET+(essential?SAB_R43_OPERATIONAL_RESERVE:userLookup?400:noticeLookup?SAB_R44_NOTIFICATION_RESERVE:0);
   if(!Number.isFinite(n)||n<1||used+n>limit)throw Object.assign(Error('Local '+(essential?'operational':'heavy-read')+' budget: '+used+' / '+limit+' used or reserved. Cached data retained. No query sent.'),{code:'local-read-budget'});
   var row={id:Date.now()+'-'+(Math.random().toString(36).slice(2)||'0'),at:Date.now(),n,label};rows.push(row);sabR33StoreLedger(rows);
   return row.id;
@@ -4459,14 +4245,6 @@ async function sabR37AccessRead(kind){
 function sabR34Locked(fn,heavy){
   if(navigator.locks&&typeof navigator.locks.request==='function')return navigator.locks.request('sab-firestore-read-ledger-v1',fn);
   return Promise.reject(Object.assign(Error('Cross-tab read lock unavailable. Read stopped; use supported HTTPS Chrome.'),{code:'local-read-budget'}));
-}
-async function sabR64TrustedProbe(ctx,collection){
-  if(!sabP1Active(ctx)||!['cases','clients'].includes(collection))throw sabR41AuthError();
-  const q=db.collection(collection).limit(1);
-  return sabR34Meter(1,'Trusted cache authorization',()=>{
-    if(!sabP1Active(ctx))throw sabR41AuthError();
-    return sabR34RawQueryGet.call(q,{source:'server'});
-  },r=>Math.max(1,r.docs.length),false);
 }
 async function sabR34Meter(n,label,work,settle,heavy){
   const uid=firebase.auth().currentUser?.uid;
@@ -4681,7 +4459,7 @@ function sabR31RecordQuota(){
 }
 function sabR31FullCooldown(key, manual){
   try{
-    var last=Number(sabSessionStore.getItem(sabP1FullAttemptKey(key))||0);
+    var last=Number(sabSessionStore.getItem('sab_r31_full_attempt_'+key)||0);
     return Date.now()-last<(manual===true?30000:300000);
   }catch(e){return false;}
 }
@@ -4691,42 +4469,20 @@ function sabShowNoCaseRead(){
   sabR23Notice('Case viewing not assigned','No case read permission is assigned to this account. Add-only access, if granted, remains available. No case query was sent.');
   return Promise.resolve(0);
 }
-// R64: check the estimated complete download before spending the first page.
-// 3,806 observed case records in this installation; 4,000 is a conservative
-// initial planning floor for a full-access Owner, not a server count.
-function sabR64FullNeed(){
-  const history=sabR29ReadHistory();
-  const prior=history.length?Math.max(...history.map(x=>Number(x.size)||0)):0;
-  const known=window._ccLoaded&&window._sabVerifiedCaseScope===_ckBase()&&Array.isArray(cc)?cc.length:0;
-  const owner=typeof isSuperAdmin==='function'&&isSuperAdmin();
-  return Math.max(owner?4000:2,Math.ceil(Math.max(prior,known)*1.05)+1);
-}
-function sabR64BudgetReady(need){
-  const status=sabR33ReadStatus();
-  if(!Number.isFinite(status.remaining))return {ok:false,need,remaining:0,next:null};
-  if(status.remaining>=need)return {ok:true,need,remaining:status.remaining,next:null};
-  let used=status.estimatedReservedOrDownloaded,next=null;
-  for(const r of status.operations.slice().sort((a,b)=>a.at-b.at)){
-    used-=r.n;if(sabR65Limit()-used>=need){next=r.at+86400000+1000;break;}
-  }
-  return {ok:false,need,remaining:status.remaining,next};
-}
-function sabR64BudgetMessage(b){return 'Local bulk budget: '+b.remaining+' remaining; about '+b.need+' required for a complete download. No case query sent. '+(b.next?'Estimated local availability: '+new Date(b.next).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST (if no other reads occur).':'Wait for the local rolling budget to recover.')+' Firebase project quota is separate.';}
-function sabR64Preflight(){
-  const b=sabR64BudgetReady(sabR64FullNeed());
-  if(b.ok)return true;
-  const msg=sabR64BudgetMessage(b);
-  if(sabMissingCaseSnapshot())sabR13ShowCasesFailure({code:'local-read-budget',message:msg});
-  sabR23Notice('Local read budget — download paused',msg);
-  return false;
-}
 function fullLoadCases(manual){
   if(!sabR41Authenticated())return Promise.resolve(0);
   if(window.sabV2NoCaseRead&&window.sabV2NoCaseRead())return sabShowNoCaseRead();
   if(_fullLoadInFlight) return _fullLoadInFlight;   // pehle se chal rahi hai
   if(!cu||!db)return Promise.resolve(0);
+  if(manual!==true&&window._ccLoaded&&window._sabVerifiedCaseScope===_ckBase())return Promise.resolve(cc.length);
+  if(manual!==true){
+    const attempted=Number(sabSessionStore.getItem(sabVaultFullAttemptKey())||0);
+    if(!sabVaultContext('cases')||(attempted&&Date.now()-attempted<86400000)){
+      if(sabMissingCaseSnapshot())sabR13ShowCasesFailure({code:'local-read-cooldown',message:'Automatic repeated full download stopped. Use deliberate Retry after reviewing available reads.'});
+      return Promise.resolve(0);
+    }
+  }
   var requestUser=cu, requestScope=_ckBase();
-  if(!sabR31QuotaBlocked()&&!sabR64Preflight())return Promise.resolve(0);
   if(sabR31QuotaBlocked()||sabR31FullCooldown(requestScope,manual)){
     var err={code:sabR31QuotaBlocked()?'resource-exhausted':'local-read-cooldown',message:sabR31QuotaBlocked()?'Quota cooldown active. Retry after the quota cooldown; no new case query was sent.':'Local read cooldown: '+(manual===true?'30 seconds':'five minutes')+' between attempts. No new Firebase query was sent.'};
     if((!window._ccLoaded||!Array.isArray(cc)||!cc.length)&&(!_sabCasesReadFailure||_sabCasesReadFailure.code==='local-read-cooldown'||sabR31QuotaBlocked()))sabR13ShowCasesFailure(err);
@@ -4748,12 +4504,20 @@ function fullLoadCases(manual){
   }catch(e){ /* UI ki galti se data load na ruke */ }
 
   // A server-confirmed snapshot is required before advancing the live cursor.
-  try{sabSessionStore.setItem(sabP1FullAttemptKey(requestScope),String(Date.now()));}catch(e){}
-  _fullLoadInFlight = casesQuery().get({source:'server'})
+  try{sabSessionStore.setItem('sab_r31_full_attempt_'+requestScope,String(Date.now()));}catch(e){}
+  _fullLoadInFlight = (async()=>{
+    const known=await sabVaultKnownCount('cases');
+    if(cu!==requestUser||_ckBase()!==requestScope)throw Object.assign(Error('Account changed'),{code:'cancelled'});
+    const remaining=sabR33ReadStatus().remaining||0,minimum=Math.max(known,cc.length||0,sabPreviousAllCount())+1;
+    if(remaining<Math.max(2,minimum))throw Object.assign(Error('Full snapshot not started: '+remaining+' local reads available; previous snapshot needs at least '+minimum+'.'),{code:'local-read-budget'});
+    sabSessionStore.setItem(sabVaultFullAttemptKey(),String(Date.now()));
+    return casesQuery().get({source:'server'});
+  })()
     .then(async function(s){
       // An old response must never populate a new login or changed permission scope.
       if(cu!==requestUser||_ckBase()!==requestScope)return 0;
       var allCases = s.docs.map(function(d){ return Object.assign({id:d.id}, d.data()); });
+      sabRecordAllCount(allCases.length);
       sabR29RecordFullRead(s.rawReadCount==null?allCases.length:s.rawReadCount); // count duplicate/empty branch reads too
       _caseVolatileBaseline=_maxUpdatedAt(allCases)|| new Date().toISOString();
       // Only advance the sync baseline once the downloaded snapshot is durable.
@@ -4766,8 +4530,8 @@ function fullLoadCases(manual){
         console.warn('Full cases load succeeded but persistent cache failed; using a session-only sync cursor.');
       }
       try{
-        _processCases(s.docs);
         sabR13ClearCasesFailure();
+        _processCases(s.docs);window._sabVaultStaffExpired=false;
         _caseLiveLastError=''; _caseLiveBadge('manual');
         var _r23Notice=document.getElementById('sabR23ReadNotice');if(_r23Notice)_r23Notice.hidden=true;
         window._sabR23StaleCaseCache=false;
@@ -4779,7 +4543,7 @@ function fullLoadCases(manual){
       if(cu!==requestUser||_ckBase()!==requestScope)return 0;
       if(e&&e.sabCompletedBranchReads>0)sabR29RecordFullRead(e.sabCompletedBranchReads);
       setFS(false);
-      if(sabR25IsQuotaError(e)){
+      if(e&&(e.code==='resource-exhausted'||/quota|daily usage/i.test(String(e.message||'')))){
         if(typeof sabR25QuotaNotice==='function')sabR25QuotaNotice(e);
         sabR23Notice('Firebase daily limit reached','The app cannot bypass Firebase quota. Existing Cases have NOT been deleted. Automatic full retries are suspended; retry after daily quota reset.');
       }
@@ -4803,8 +4567,8 @@ function _handleLoadErr(e){
   } else if(e){
     console.warn('cases load error:', e.code||e.message);
   }
-  if(e && typeof toast==='function'){
-    toast('❌ Cases could not load: '+(e.code==='failed-precondition'?'Firestore index required':(e.message||e.code||'unknown error')));
+  if(e && typeof toast==='function' && _currentPg!=='dash'){
+    toast('Cases could not load. Open Dashboard for details.');
   }
 }
 
@@ -4855,11 +4619,14 @@ function removeOneCase(id){
 // DATA SAFE: ye sirf server se FRESH cases laata hai (read), kuch delete/modify NAHI karta.
 function forceRefreshCases(el){
   if(window.sabV2NoCaseRead&&window.sabV2NoCaseRead())return sabShowNoCaseRead();
-  if(cu&&cu.accessModel==='v2'&&!(typeof isSuperAdmin==='function'&&isSuperAdmin())){
+  if(!sabHasAllCaseRead()){
     return window.sabR23ManualFullLoad();
   }
   
-  if(cc && cc.length && sabSessionStore.getItem(_ckSync()) && !_deltaBroken) return Promise.resolve(deltaSync(true)).then(n=>{sabR47AutoReconcile();return n;});
+  if(window._ccLoaded&&window._sabVerifiedCaseScope===_ckBase()&&sabSessionStore.getItem(_ckSync())){
+    if(_deltaBroken){sabR23Notice('Incremental sync paused','Resolve the index or permission problem first. No automatic full download.');return Promise.resolve(0);}
+    return Promise.resolve(deltaSync(true)).then(n=>{sabR47AutoReconcile();return n;});
+  }
   return window.sabR23ManualFullLoad();
 }
 // ===== DATA BACKUP (Settings) =====
@@ -5098,14 +4865,14 @@ function _watchAuth(){
 // Faida sirf sanjhe computer par tha (logout par data mit jaata). Zaati
 // laptop/mobile par koi faida nahi tha, ulta har login 3000 reads leta.
 // Ab hamesha OFF — data bacha rehta hai, login sasta rehta hai.
-function isSharedDevice(){return !sabP1Active();}
+function isSharedDevice(){return true;}
 function sabR35SetTrustedDevice(){sabR35RenderDeviceSetting();}
 function sabR35RenderDeviceSetting(){var p=document.getElementById('sabDeviceCachePanel');if(p){p.hidden=true;p.style.display='none';}}
 var sabR35CacheWrites=new Set(),sabR35PurgePending=null;
-async function sabR35PurgeLocal(){sabR53ClearSession();return sabP1PurgeOwned();}
-function sabR35ClearAfterWrites(){sabP1Disable();return Promise.allSettled([...sabR35CacheWrites]).then(sabR35PurgeLocal);}
+function sabR35PurgeLocal(){sabR53ClearSession();return Promise.resolve(true);}
+function sabR35ClearAfterWrites(){return Promise.allSettled([...sabR35CacheWrites]).then(sabR35PurgeLocal);}
 document.addEventListener('DOMContentLoaded',sabR35RenderDeviceSetting);
-function doLogout(options){sabR53ClearSession();var purge=true;var localOnly=!!(options&&options.localOnly);_launchedFor=null;_msReady=false;_currentPg='';_rCasesHash='';_pgReady={};if(_casesUnsub){try{_casesUnsub();}catch(e){}}_casesUnsub=null;
+function doLogout(options){window._sabVaultStaffExpired=false;sabR53ClearSession();var purge=true;var localOnly=!!(options&&options.localOnly);_launchedFor=null;_msReady=false;_currentPg='';_rCasesHash='';_pgReady={};if(_casesUnsub){try{_casesUnsub();}catch(e){}}_casesUnsub=null;
   cu=null;
   try{ if(typeof firebase!=='undefined'&&firebase.apps.length){const task=sabR59SignOut();sabR41SignOutPromise=task;task.catch(e=>console.warn('Sign out failed:',e)).finally(()=>{if(sabR41SignOutPromise===task)sabR41SignOutPromise=null;});} }catch(e){}
   sabSessionStore.removeItem('sr_s');window._ccLoaded=false;window._sabVerifiedCaseScope=null;_cacheMem=null;_cacheMemKey=null;_caseVolatileBaseline='';
@@ -5126,6 +4893,7 @@ function doLogout(options){sabR53ClearSession();var purge=true;var localOnly=!!(
     cc=[];  // memory hamesha saaf — cache disk par rehta hai, RAM mein nahi
   }catch(e){}
   _sabR23ColdAttemptedThisSession.clear();
+  sabR13ClearCasesFailure();
   document.getElementById('lw').classList.remove('hide');
   document.getElementById('app').style.display='none';
   document.getElementById('lu').value='';document.getElementById('lp').value='';
@@ -5146,7 +4914,9 @@ function _debounce(fn, ms){
     t = setTimeout(function(){ fn.apply(self,args); }, ms||250);
   };
 }
-var doSrchD        = _debounce(function(){ if(typeof doSrch==='function') doSrch(); }, 250);
+var sabSearchDebouncedRender = _debounce(function(){ if(_currentPg==='search' && typeof doSrch==='function') doSrch(); }, 250);
+function doSrchD(){sabSearchManualChange();sabSearchDebouncedRender();}
+function sabSearchDateChange(){sabSearchManualChange();doSrch();}
 var sabR47SearchD=_debounce(function(){sabR47SearchLookup().catch(e=>console.warn('Case lookup:',e));},900);
 var renderTawanD   = _debounce(function(){ if(typeof renderTawan==='function')   renderTawan();   }, 250);
 var renderClientsD = _debounce(function(){ if(typeof renderClients==='function') renderClients(); }, 250);
@@ -6234,15 +6004,15 @@ function sab56RegionKey(s){return String(s||'').trim().replace(/\s+region$/i,'')
 function sab56Dept(c){return [...new Map([c.dept,...(Array.isArray(c.depts)?c.depts:[])].map(x=>String(x||'').trim()).filter(Boolean).map(x=>[x.toLowerCase(),x])).values()];}
 function sab56Pct(n,d){return d?100*n/d:0;}
 function sab56Verified(){return window._ccLoaded===true&&window._sabVerifiedCaseScope===_ckBase()&&!_sabCasesReadFailure;}
-function sab56Drill(test){const yr=String(dashYear||'');clrSrch();_pendingFilters={customFilter:c=>(!yr||String(c.year)===yr)&&test(c)};goPage('search');}
+function sab56Drill(test,visible={}){const yr=String(dashYear||'');clrSrch();_pendingFilters={year:yr,customFilter:test,...visible};goPage('search');}
 function sab56Btn(label,n,color,fn){const b=document.createElement('button');b.type='button';b.className='sab56-stat';b.style.setProperty('--metric',color);const v=document.createElement('strong');v.textContent=String(n);const l=document.createElement('small');l.textContent=label;b.append(v,l);b.onclick=fn;return b;}
 function sab56RegionCards(regions,src){const host=document.getElementById('regCards');host.replaceChildren();host.style.setProperty('--region-count',Math.max(1,regions.length));host.classList.toggle('sab56-dense',regions.length>=8);for(const region of regions){const key=sab56RegionKey(region),matches=c=>sab56RegionKey(c.region)===key,rows=src.filter(matches),s=sab56Stats(rows);const card=document.createElement('section');card.className='rcard sab56-region';const name=document.createElement('button');name.className='sab56-region-name';name.textContent=region;name.onclick=()=>sab56Drill(matches);card.append(name);const main=document.createElement('div');main.className='sab56-rmain';for(const [l,k,col] of [['Total','total','#1955a2'],['Closed','closed','#27833e'],['Active','active','#dc3535']])main.append(sab56Btn(l,s[k],col,()=>sab56Drill(c=>matches(c)&&(k==='total'||(k==='closed'?sab56Status(c)==='closed':sab56Status(c)!=='closed')))));card.append(main);const ratio=document.createElement('div');ratio.className='sab56-ratio';ratio.title=s.total?sab56Pct(s.closed,s.total).toFixed(1)+'% Closed':'No cases';if(!s.total)ratio.style.background='#e2e8f0';const done=document.createElement('span');done.style.width=sab56Pct(s.closed,s.total)+'%';ratio.append(done);card.append(ratio);const sub=document.createElement('div');sub.className='sab56-rsub';for(const [l,k,col] of [['Zimmedar','pending_z','#dc3535'],['Meeting','meeting','#087f8c'],['Office','pending_o','#089bb5'],['Ifta','ifta','#9333b0']])sub.append(sab56Btn(l,s[k],col,()=>sab56Drill(c=>matches(c)&&sab56Status(c)===k)));card.append(sub);if(s.other)card.append(sab56Btn('Other active',s.other,'#dc3535',()=>sab56Drill(c=>matches(c)&&!['closed','pending_z','meeting','pending_o','ifta'].includes(sab56Status(c)))));const head=document.createElement('div');head.className='sab56-guideline';for(const label of ['','Total','Pend.','Closed']){const t=document.createElement('small');t.textContent=label;head.append(t);}card.append(head);for(const [k,l,col,bg] of sab56Guides){const line=document.createElement('div');line.className='sab56-guideline';line.style.background=bg;const label=document.createElement('button');label.type='button';label.textContent=l;label.style.color=col;label.onclick=()=>sab56Drill(c=>matches(c)&&sab56Guide(c,k));line.append(label);for(const [st,color] of [['total',col],['pending','#dc3535'],['closed','#27833e']]){const b=document.createElement('button');b.type='button';b.textContent=s.guides[k][st];b.style.color=color;b.title=l+' '+st;b.onclick=()=>sab56Drill(c=>matches(c)&&sab56Guide(c,k)&&(st==='total'||sab56GuideClosed(c,k)===(st==='closed')));line.append(b);}card.append(line);}host.append(card);}}
 function sab56Departments(rows){const m=new Map();for(const c of rows)for(const label of sab56Dept(c)){const k=label.toLowerCase();if(!m.has(k))m.set(k,{label,rows:[]});m.get(k).rows.push(c);}return [...m.values()].map(d=>({...d,...sab56Stats(d.rows)})).sort((a,b)=>b.total-a.total||a.label.localeCompare(b.label));}
 function sab56MonthRows(rows,year){const r=Array.from({length:12},()=>({received:0,closed:0}));for(const c of rows){for(const [key,field] of [['received','openDate'],['closed','closeDate']]){if(key==='closed'&&sab56Status(c)!=='closed')continue;const m=/^(\d{4})-(\d{2})-\d{2}/.exec(String(c[field]||''));if(m&&(!year||m[1]===String(year))&&+m[2]>=1&&+m[2]<=12)r[+m[2]-1][key]++;}}return r;}
 function sab56Chart(rows){const host=document.getElementById('sab56MonthlyBody'),data=sab56MonthRows(rows,dashYear);const max=Math.max(1,...data.flatMap(d=>[d.received,d.closed]));const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 480 160');svg.setAttribute('role','img');svg.setAttribute('aria-label','Monthly opened and closed cases; values available in bar tooltips');const add=(tag,attrs,text)=>{const e=document.createElementNS(ns,tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);if(text!=null)e.textContent=text;svg.append(e);return e;};const top=14,base=130,step=36,offset=41;const cap=Math.ceil(max/4)*4;for(const val of [0,cap/2,cap]){const yy=base-(base-top)*val/cap;add('text',{x:28,y:yy+3,'text-anchor':'end','font-size':10,fill:'#64748b'},val);if(val===0)add('line',{x1:35,y1:yy,x2:471,y2:yy,stroke:'#cbd5e1','stroke-width':1});}const months=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];data.forEach((d,i)=>{const x=offset+i*step;for(const [k,color,dx] of [['received','#2463a8',0],['closed','#27833e',13]]){const h=(base-top)*d[k]/cap;const bar=add('rect',{x:x+dx,y:base-h,width:11,height:h,rx:2,fill:color});const t=document.createElementNS(ns,'title');t.textContent=months[i]+': '+d[k]+' '+k;bar.append(t);}add('text',{x:x+12,y:146,'text-anchor':'middle','font-size':10,fill:'#64748b'},months[i]);});host.replaceChildren(svg);document.getElementById('sab56MonthlyNote').textContent=dashYear?'Case dates in '+dashYear+' · selected case year':'All selected years combined by month';}
 function sab56DeptTable(rows,all=false){const ds=sab56Departments(rows),host=document.getElementById(all?'sab56DeptDialogBody':'sab56DeptBody');host.replaceChildren();const q=all?document.getElementById('sab56DeptSearch').value.trim().toLowerCase():'';for(const d of (all?ds.filter(x=>x.label.toLowerCase().includes(q)):ds.slice(0,5))){const tr=document.createElement('tr'),td=document.createElement('td');td.textContent=d.label;td.title=d.label;tr.append(td);for(const [key,col] of [['total','#1955a2'],['closed','#27833e'],['active','#dc3535']]){const cell=document.createElement('td'),b=document.createElement('button');b.type='button';b.textContent=d[key];b.style.color=col;b.onclick=()=>{if(document.getElementById('sab56DeptDialog').open)document.getElementById('sab56DeptDialog').close();sab56Drill(c=>sab56Dept(c).some(x=>x.toLowerCase()===d.label.toLowerCase())&&(key==='total'||(key==='closed'?sab56Status(c)==='closed':sab56Status(c)!=='closed')));};cell.append(b);tr.append(cell);}const p=document.createElement('td');p.textContent=sab56Pct(d.closed,d.total).toFixed(0)+'%';tr.append(p);host.append(tr);}return ds;}
-function sab56Recent(rows){const sorted=_sortByCaseNoDesc(rows.slice()).sort((a,b)=>{const x=sab56Millis(a.createdAt||a.createdBy?.at),y=sab56Millis(b.createdAt||b.createdBy?.at);return (Number.isFinite(y)?y:0)-(Number.isFinite(x)?x:0);});const tb=document.getElementById('dTB');tb.replaceChildren();for(const c of sorted.slice(0,5)){const tr=document.createElement('tr');tr.tabIndex=0;tr.onclick=()=>viewC(c.id,true);tr.onkeydown=e=>{if(e.key==='Enter')viewC(c.id,true);};const stamp=sab56RegisteredTime(c);for(const v of [c.caseNo||'—',stamp.replace(/\s*IST$/,''),String(c.region||'').replace(/\s+Region$/i,''),sab56RegisteredBy(c)]){const td=document.createElement('td');td.textContent=v;td.title=v;tr.append(td);}const td=document.createElement('td');td.innerHTML=sBdg(c.status);tr.append(td);tb.append(tr);}if(!tb.children.length){const tr=tb.insertRow(),td=tr.insertCell();td.colSpan=5;td.textContent=sab56Verified()?'No cases':'Cases not verified';}}
-function sab56Overview(){const s=sab56Stats(sab56YearRows()),p=sab56Pct(s.closed,s.total),ok=sab56Verified();const put=(id,v)=>{const e=document.getElementById(id);if(e)e.textContent=ok?v:'—';};put('sab56Active',s.active);put('sab56ClosedPct',p.toFixed(1)+'%');put('sab56ActivePct',sab56Pct(s.active,s.total).toFixed(1)+'%');put('sab56DonutPct',p.toFixed(1)+'%');document.getElementById('sab56Donut').style.background=ok&&s.total?'conic-gradient(#27833e '+p+'%,#dc3535 0)':'#e2e8f0';const extra=document.getElementById('sab56Other');extra.hidden=!s.other;put('sab56OtherCount',s.other);put('sab58ActiveTotal',s.active+' Cases');for(const k of ['pending_z','meeting','pending_o','ifta']){const pct=sab56Pct(s[k],s.active);put('sab56pct_'+k,pct.toFixed(1)+'%');const el=document.getElementById('sab56pct_'+k);if(el)el.closest('button').style.setProperty('--sab58-share',(ok?Math.max(0,Math.min(100,pct)):0)+'%');}document.getElementById('sab56Unverified').hidden=ok;if(!ok)document.querySelectorAll('#pg-dash [id^="sc"]').forEach(e=>e.textContent='—');}
+function sab56Recent(rows){const sorted=_sortByCaseNoDesc(rows.slice()).sort((a,b)=>{const x=sab56Millis(a.createdAt||a.createdBy?.at),y=sab56Millis(b.createdAt||b.createdBy?.at);return (Number.isFinite(y)?y:0)-(Number.isFinite(x)?x:0);});const tb=document.getElementById('dTB');tb.replaceChildren();for(const c of sorted.slice(0,5)){const tr=document.createElement('tr');tr.tabIndex=0;tr.onclick=()=>viewC(c.id,true);tr.onkeydown=e=>{if(e.key==='Enter')viewC(c.id,true);};const stamp=sab56RegisteredTime(c);for(const v of [c.caseNo||'—',stamp.replace(/\s*IST$/,''),String(c.region||'').replace(/\s+Region$/i,''),sab56RegisteredBy(c)]){const td=document.createElement('td');td.textContent=v;td.title=v;tr.append(td);}const td=document.createElement('td');td.innerHTML=sBdg(c.status);tr.append(td);tb.append(tr);}if(!tb.children.length){const tr=tb.insertRow(),td=tr.insertCell();td.colSpan=5;td.textContent=sab56Verified()?'No cases':(_sabCasesReadFailure?'Cases could not load.':'Loading cases…');}}
+function sab56Overview(){const s=sab56Stats(sab56YearRows()),p=sab56Pct(s.closed,s.total),ok=sab56Verified();const put=(id,v)=>{const e=document.getElementById(id);if(e)e.textContent=ok?v:'—';};put('sab56Active',s.active);put('sab56ClosedPct',p.toFixed(1)+'%');put('sab56ActivePct',sab56Pct(s.active,s.total).toFixed(1)+'%');put('sab56DonutPct',p.toFixed(1)+'%');document.getElementById('sab56Donut').style.background=ok&&s.total?'conic-gradient(#27833e '+p+'%,#dc3535 0)':'#e2e8f0';const extra=document.getElementById('sab56Other');extra.hidden=!s.other;put('sab56OtherCount',s.other);put('sab58ActiveTotal',s.active+' Cases');for(const k of ['pending_z','meeting','pending_o','ifta']){const pct=sab56Pct(s[k],s.active);put('sab56pct_'+k,pct.toFixed(1)+'%');const el=document.getElementById('sab56pct_'+k);if(el)el.closest('button').style.setProperty('--sab58-share',(ok?Math.max(0,Math.min(100,pct)):0)+'%');}if(!ok)document.querySelectorAll('#pg-dash [id^="sc"]').forEach(e=>e.textContent='—');}
 function sab56AuditFilter(){const sel=document.getElementById('sab56RegisteredFilter'),value=sel.value,values=[...new Set(cc.map(sab56RegisteredBy))].sort();sel.replaceChildren(new Option('All accounts',''),...values.map(v=>new Option(v,v)));sel.value=values.includes(value)?value:'';return sel.value;}
 
 // At most one existing metered document read after a successful save, never a full reload.
@@ -6369,7 +6139,7 @@ function rDash(){
   setTH(document.getElementById('dTH'),THS);
   const rows=sab56YearRows();sab56Recent(rows);
   if(typeof updStats==='function')updStats();rRegCards();
-  if(sab56Verified()){sab56Chart(rows);sab56DeptTable(rows);}else{document.getElementById('sab56MonthlyBody').textContent='Awaiting verified cases';document.getElementById('sab56MonthlyNote').textContent='';document.getElementById('sab56DeptBody').replaceChildren();}
+  if(sab56Verified()){sab56Chart(rows);sab56DeptTable(rows);}else{document.getElementById('sab56MonthlyBody').textContent=_sabCasesReadFailure?'Cases unavailable':'Loading cases…';document.getElementById('sab56MonthlyNote').textContent='';document.getElementById('sab56DeptBody').replaceChildren();}
 
 }
 var _rCasesHash = '';
@@ -6547,6 +6317,7 @@ function msToggle(id){
   });
   if(!isOpen){
     if(id==='ms-sDp' && MS[id])msSetOptions(id,sabMasterDepartmentOptions());
+    if(id.startsWith('ms-s'))msRenderOptions(id); // sync checkboxes with current selection
     drop.classList.add('open');
     const wrap=document.getElementById(id);
     if(wrap){const btn=wrap.querySelector('.ms-btn');if(btn){btn.classList.add('active');btn.setAttribute('aria-expanded','true');}}
@@ -6589,12 +6360,25 @@ function msRenderOptions(id,filter){
   });
 }
 function msFilter(id,q){msRenderOptions(id,q);}
-function msTick(id,val,checked){
-  if(checked)MS[id].selected.add(val);else MS[id].selected.delete(val);
-  msUpdateBtn(id); if(id.startsWith('ms-s'))doSrch._page=1; if(MS[id].onChange)MS[id].onChange();
+// Manual Search edits must not intersect with stale, invisible drill-down predicates.
+function sabSearchResetDrill(){
+  doSrch._customFilter=null;doSrch._halfSt=null;doSrch._tawnSt=null;
+  doSrch._tafhimSt=null;doSrch._tabadlaSt=null;doSrch._mazSt=null;
 }
-function msSelectAll(id){MS[id].options.forEach(o=>MS[id].selected.add(o.value));msRenderOptions(id);msUpdateBtn(id);if(id.startsWith('ms-s'))doSrch._page=1;if(MS[id].onChange)MS[id].onChange();}
-function msClearAll(id){if(!MS[id])return;MS[id].selected.clear();msRenderOptions(id);msUpdateBtn(id);if(id.startsWith('ms-s'))doSrch._page=1;if(MS[id].onChange)MS[id].onChange();}
+function sabSearchManualChange(){
+  _pendingFilters=null;sabSearchResetDrill();doSrch._page=1;
+}
+function msNotifyChange(id){
+  if(id.startsWith('ms-s'))sabSearchManualChange();
+  if(MS[id].onChange)MS[id].onChange();
+}
+function msTick(id,val,checked){
+  if(!MS[id])return;
+  if(checked)MS[id].selected.add(val);else MS[id].selected.delete(val);
+  msUpdateBtn(id);msNotifyChange(id);
+}
+function msSelectAll(id){if(!MS[id])return;MS[id].options.forEach(o=>MS[id].selected.add(o.value));msRenderOptions(id);msUpdateBtn(id);msNotifyChange(id);}
+function msClearAll(id){if(!MS[id])return;MS[id].selected.clear();msRenderOptions(id);msUpdateBtn(id);msNotifyChange(id);}
 function msClearSilent(id){if(!MS[id])return;MS[id].selected.clear();msRenderOptions(id);msUpdateBtn(id);}
 function msUpdateBtn(id){
   const wrap=document.getElementById(id);
@@ -6627,7 +6411,7 @@ function msSetV(id,vals){msSet(id,vals);}
 function msSetOptions(id,options){if(!MS[id])return;const prev=new Set(MS[id].selected);const unchanged=JSON.stringify(MS[id].options)===JSON.stringify(options);if(unchanged)return;MS[id].options=options;const allowed=new Set(options.map(o=>o.value));MS[id].selected=new Set([...prev].filter(v=>allowed.has(v)));msRenderOptions(id);msUpdateBtn(id);}
 function updateActiveFilterCount(){
   let cnt=0;
-  if((document.getElementById("sSubject")||{}).value?.trim())cnt++;
+  ['sq','sCN','sSubject','sDF','sDT','sOldDays','sOldReg','sOldDiv','sOldKab','sOldShh','sInst'].forEach(id=>{if(String((document.getElementById(id)||{}).value||'').trim())cnt++;});
   ['ms-sMuf','ms-sYr','ms-sRg','ms-sSt','ms-sDv','ms-sDi','ms-sDp','ms-sStat','ms-sGd'].forEach(id=>{if(MS[id])cnt+=MS[id].selected.size;});
   const el=document.getElementById('activeFilterCount');
   if(el){el.textContent=cnt+' active';el.style.display=cnt>0?'inline':'none';}
@@ -6667,14 +6451,7 @@ function initMultiSelects(){
   const mufattish=sabSearchInvestigatorOptions();
   msCreate('ms-sMuf','Investigator (All)',mufattish,doSrch);MS['ms-sMuf']._label='Investigator';
   const years=uniq(cc.map(function(c){return c.year?String(c.year):'';})).map(function(y){return{value:y,label:y};});
-  msCreate('ms-sYr','Year (All)',years,function(){
-    // Year change hone par purana filter show/hide
-    var sel = MS['ms-sYr'] ? Array.from(MS['ms-sYr'].selected) : [];
-    var hasOld = sel.some(function(y){ return y==='2022'||y==='2023'; });
-    var oldSec = document.getElementById('oldLocFilters');
-    if(oldSec) oldSec.style.display = hasOld ? 'block' : 'none';
-    doSrch();
-  });MS['ms-sYr']._label='Year';
+  msCreate('ms-sYr','Year (All)',years,doSrch);MS['ms-sYr']._label='Year';
   const regions=uniq(cc.map(function(c){return c.region||'';})).map(function(r){return{value:r,label:r};});
   msCreate('ms-sRg','Region (All)',regions,sFS);MS['ms-sRg']._label='Region';
   msCreate('ms-sSt','State (All)',[],sFD);MS['ms-sSt']._label='State';
@@ -6729,7 +6506,14 @@ function sabSearchCounts(rows){
   const box=document.getElementById('sabSearchCounts');box.title=unknown?'Case data not verified':'Counts for matching loaded cases; pending includes all non-closed statuses';
 }
 function sabR51SearchFields(c){return [c.name,c.mobile,c.empCode,c.mansab,c.caseNo,c.subject,c.dept,c.mufattish,sab56RegisteredBy(c),sab56UpdatedBy(c),...(Array.isArray(c.depts)?c.depts:[]),...(Array.isArray(c.persons)?c.persons.filter(Boolean).flatMap(p=>[p.name,p.mobile,p.empCode,p.mansab]):[])];}
+function sabSearchSyncOldLocation(){
+  const hasOld=msGet('ms-sYr').some(y=>y==='2022'||y==='2023');
+  const oldSec=document.getElementById('oldLocFilters');
+  if(oldSec)oldSec.style.display=hasOld?'block':'none';
+  if(!hasOld)['sOldReg','sOldDiv','sOldKab','sOldShh'].forEach(id=>{const e=document.getElementById(id);if(e)e.value='';});
+}
 function doSrch(){
+  sabSearchSyncOldLocation();
   setTH(document.getElementById('srTH'),THF);
   const q=(document.getElementById('sq').value||'').toLowerCase().trim();
   const cn=(document.getElementById('sCN').value||'').toLowerCase().trim();
@@ -6778,7 +6562,7 @@ function doSrch(){
       var cDepts=(c.depts&&c.depts.length?c.depts:(c.dept?[c.dept]:[])).map(norm);
       if(!dpsN.some(function(d){return cDepts.includes(d);}))return false;
     }
-    if(sssN.length&&!sssN.includes(norm(c.status)))return false;
+    if(sssN.length&&!sssN.includes(norm(sabCanonicalStatus(norm(c.status)))))return false;
     if(gdsN.length){
       var cgs=(c.guides&&c.guides.length?c.guides:(c.guide?[c.guide]:[])).map(norm);
       if(!gdsN.some(function(g){return cgs.includes(g);}))return false;
@@ -7112,35 +6896,37 @@ function srchPgGo(pg){
 }
 function clrSrch(){
   doSrch._page=1; doSrch._res=[];
-  doSrch._customFilter=null; doSrch._halfSt=null; doSrch._tawnSt=null; doSrch._tafhimSt=null; doSrch._tabadlaSt=null; doSrch._mazSt=null;
+  _pendingFilters=null;sabSearchResetDrill();
   ['sq','sCN','sSubject','sDF','sDT','sOldDays','sCDF','sCDT','sOldReg','sOldDiv','sOldKab','sOldShh','sInst'].forEach(function(id){var e=document.getElementById(id);if(e)e.value='';});
-  ['ms-sMuf','ms-sYr','ms-sRg','ms-sSt','ms-sDv','ms-sDi','ms-sDp','ms-sStat','ms-sGd'].forEach(function(id){msClearAll(id);});
+  const dateType=document.getElementById('sDateType');if(dateType)dateType.value='open';
+  ['ms-sMuf','ms-sYr','ms-sRg','ms-sSt','ms-sDv','ms-sDi','ms-sDp','ms-sStat','ms-sGd'].forEach(function(id){msClearSilent(id);});
   if(MS['ms-sSt'])sabRefreshSearchLocations();
+  sabSearchSyncOldLocation();updateActiveFilterCount();
 }
 function clrSrchAndSearch(){clrSrch();doSrch();}
 function fByGS(g, subSt){
   clrSrch();
   var _yr = dashYear;
-  _pendingFilters = subSt ? {gd:g, subSt:subSt, customFilter:function(c){return !_yr||String(c.year||'')===_yr;}} : {gd:g, customFilter:function(c){return !_yr||String(c.year||'')===_yr;}};
+  _pendingFilters = subSt ? {gd:g, subSt:subSt, year:String(_yr||'')} : {gd:g, year:String(_yr||'')};
   goPage('search');
 }
 function fByG(g){
   clrSrch();
   var _yr = dashYear;
-  _pendingFilters = {gd: g, customFilter: function(c){ return !_yr || String(c.year||'')===_yr; }};
+  _pendingFilters = {gd: g, year:String(_yr||'')};
   goPage('search');
 }
 function fByS(s){
   clrSrch();
   var _yr = dashYear;
-  _pendingFilters = s ? {stat: s, customFilter: function(c){ return !_yr || String(c.year||'')===_yr; }} : {customFilter: function(c){ return !_yr || String(c.year||'')===_yr; }};
+  _pendingFilters = s ? {stat: s, year:String(_yr||'')} : {year:String(_yr||'')};
   goPage('search');
 }
 function fByR(r,status){
   clrSrch();
   var short=HIER_KEY_MAP[r]||r;
   var _yr = dashYear;
-  _pendingFilters = {rg: short, stat: (status!==undefined?status:null), customFilter: function(c){ return !_yr || String(c.year||'')===_yr; }};
+  _pendingFilters = {rg: short, stat: (status!==undefined?status:null), year:String(_yr||'')};
   goPage('search');
 }
 // Filter by Region + Guide type (tawan/halfia)
@@ -7151,14 +6937,14 @@ function fByRG(r, guide){
   clrSrch();
   var short = HIER_KEY_MAP[r]||r;
   var _yr = dashYear;
-  _pendingFilters = {rg: short, gd: guide, customFilter: function(c){ return !_yr || String(c.year||'')===_yr; }};
+  _pendingFilters = {rg: short, gd: guide, year:String(_yr||'')};
   goPage('search');
 }
 function fByRGS(r, guide, subSt){
   clrSrch();
   var short = HIER_KEY_MAP[r]||r;
   var _yr = dashYear;
-  _pendingFilters = {rg: short, gd: guide, subSt: subSt, customFilter: function(c){ return !_yr || String(c.year||'')===_yr; }};
+  _pendingFilters = {rg: short, gd: guide, subSt: subSt, year:String(_yr||'')};
   goPage('search');
 }
 
@@ -7166,10 +6952,11 @@ function applyPendingFilters(){
   if(!_pendingFilters) return;
   var pf = _pendingFilters;
   _pendingFilters = null;
-  if(pf.rg){ msSet('ms-sRg', [pf.rg]); sFS(); }
+  if(pf.year)msSet('ms-sYr',[String(pf.year)]);
+  if(pf.rg){ msSet('ms-sRg', [pf.rg]); sabRefreshSearchLocations(); }
   if(pf.gd) msSet('ms-sGd', [pf.gd]);
   if(pf.stat !== null && pf.stat !== undefined){
-    if(pf.stat==='') msClearAll('ms-sStat');
+    if(pf.stat==='') msClearSilent('ms-sStat');
     else msSet('ms-sStat', [pf.stat]);
   }
   if(pf.subSt){
@@ -8772,16 +8559,7 @@ function sabR25SaveNotice(message,isError){
   var label=document.createElement('strong');label.textContent=isError?'⚠️ Save interrupted — ':'ℹ️ Save Status — ';
   box.appendChild(label);
   box.appendChild(document.createTextNode(message));
-  if(isError&&/client directory|local.read.budget/i.test(String(message))&&sabR41Authenticated()&&isSuperAdmin()){
-    const b=document.createElement('button');b.type='button';b.className='btn bpri bsm';b.style.marginLeft='10px';b.textContent='Recover Client Directory';
-    b.onclick=async()=>{b.disabled=true;try{
-      if(window._savingCase)throw Error('Save still running; retry after it finishes.');
-      if(!sabP1Active()&&!await sabR64EnableTrusted())return;
-      if(!await window.loadClients(true))throw Error(_clientLoadState?.error||'Client directory not verified.');
-      sabR25SaveNotice('Client directory verified. Your form is retained. Click Save Case again.',false);
-    }catch(e){toast(String(e.message||e));}finally{b.disabled=false;}};
-    box.appendChild(b);
-  }
+
 }
 function sabR25SaveDraftNow(){
   try{
@@ -14924,6 +14702,14 @@ function sabR32ClientState(){
  }
  return _clientLoadState;
 }
+async function sabVaultRestoreClients(){
+ if(!isSuperAdmin())return;
+ const c=await sabVaultRead('clients');
+ if(!c||!sabR41Authenticated()||!isSuperAdmin())return;
+ sabSessionStore.setItem(_ckClients(),JSON.stringify(c.rows));
+ sabSessionStore.setItem(_ckClientsTs(),String(c.cachedAt||c.fullAt));
+ if(typeof c.directory==='string')sabSessionStore.setItem(_ckClients()+'_r38meta',JSON.stringify({directory:c.directory,fullAt:c.fullAt}));
+}
 function loadClientsCached(){if(sabR32ClientState())renderClients();}
 function loadClients(force){
  var state=sabR32ClientState();if(!state)return Promise.resolve(false);
@@ -16332,7 +16118,7 @@ function deptClose(){
   async function sabLoadCurrentProfile(){
     var authUser=firebase.auth().currentUser;
     if(!authUser) throw new Error('No authenticated user.');
-    await sabRefreshClaims(!!sabP1ReadMarker());
+    await sabRefreshClaims(false);
     if(sabClaims.superadmin!==true && !authUser.emailVerified){
       try{await authUser.sendEmailVerification();}catch(_ignore){}
       throw new Error('Email verification is required. Check the Firebase verification message in your inbox, then sign in again.');
@@ -16402,6 +16188,7 @@ function deptClose(){
     sabR36ForceLocalRevocation();
   }
   function sabR36ForceLocalRevocation(){
+    const revokedUid=firebase.auth().currentUser?.uid||cu?.authUid;sabVaultRevoke(revokedUid).catch(()=>{});
     if(_casesUnsub){try{_casesUnsub();}catch(e){} _casesUnsub=null;}
     sabStopOwnProfileWatch();
     window._ccLoaded=false;window._sabVerifiedCaseScope=null;
@@ -16455,7 +16242,7 @@ function deptClose(){
   }
   var sabBeforeLogout=window.doLogout;
   if(typeof sabBeforeLogout==='function')window.doLogout=function(){sabStopOwnProfileWatch();return sabBeforeLogout.apply(this,arguments);};
-  async function sabFinishLogin(profile,restoring=false,trustedTicket=null,trustedWanted=false){
+  async function sabFinishLogin(profile){
     if(!firebase.auth().currentUser||firebase.auth().currentUser.uid!==profile.authUid)throw sabR41AuthError();
     // A profile was successfully read from Firestore for the signed-in UID.
     setFS(true);
@@ -16469,19 +16256,16 @@ function deptClose(){
     }
     if(!sabR41Authenticated())throw sabR41AuthError();
     if(cu.mustChangePassword===true || cu.mustChangePw===true){
-      await sabP1PurgeOwned(); // do not activate persistent cache before required password change
       document.getElementById('app').style.display='none';
       document.getElementById('lw').classList.add('hide');
       sabShowForcedPasswordChange();
       return;
     }
     if(!sabR41Authenticated())throw sabR41AuthError();
-    const trusted=await sabP1Bind(profile,restoring,trustedTicket);
+    // Owner client snapshot restored before any page can start its directory query.
+    await sabVaultRestoreClients();
     if(!sabR41Authenticated())throw sabR41AuthError();
     launch();
-    const recoveryHost=document.getElementById('sabR64TrustedStatus');
-    if(recoveryHost){recoveryHost.textContent='';sabR64RenderRecovery(recoveryHost);}
-    if(trustedWanted&&!trusted&&typeof toast==='function')toast('Trusted cache not enabled — RAM-only mode');
     sabApplyNavigation();
     sabWatchOwnProfile(profile);
   }
@@ -16508,10 +16292,11 @@ function deptClose(){
     error.style.display='none'; button.disabled=true; button.textContent='⏳ Signing in...';
     try{
       if(!window._sabR53PrivacyReady||sabR59PendingLogout())throw Error("Secure session initialization failed. Close old SAB tabs and reload.");
-      const trustedWanted=document.getElementById('sabP1TrustedDevice')?.checked===true;
       await firebase.auth().signInWithEmailAndPassword(email,password);
-      const trustedTicket=await sabP1FreshReset(trustedWanted);
-      await sabFinishLogin(await sabLoadCurrentProfile(),false,trustedTicket,trustedWanted);
+      const profile=await sabLoadCurrentProfile();
+      await sabVaultUnlock(password,profile.authUid);
+      password='';document.getElementById('lp').value='';
+      await sabFinishLogin(profile);
     }catch(err){
       try{ await sabR59SignOut(); }catch(_e){}
       // A wrong credential is an ordinary form error, not a connection diagnosis.
@@ -16538,12 +16323,13 @@ function deptClose(){
         unsubscribe=firebase.auth().onAuthStateChanged(()=>finish(),finish);
         if(done)unsubscribe();
       });
-      if(!firebase.auth().currentUser){await sabP1PurgeOwned();return;}
+      if(!firebase.auth().currentUser) return;
       if(!window._sabR53PrivacyReady||sabR59PendingLogout())throw Error('Secure session unavailable. Sign in again.');
       const profile=await sabLoadCurrentProfile();
+      if(sabVaultSupported()&&!await sabVaultResume(profile.authUid))throw Error('Sign in once with your password to unlock your encrypted cache. Automatic repeat downloads are stopped.');
       // Preserve the current route on a verified refresh, not on a fresh login.
       sabSessionStore.setItem('sr_session','1');
-      await sabFinishLogin(profile,true);
+      await sabFinishLogin(profile);
     }catch(_err){
       if(cu){window.doLogout({localOnly:true});return;}
       try{ await sabR59SignOut(); }catch(_e){}
@@ -17038,6 +16824,7 @@ function deptClose(){
       var credential=firebase.auth.EmailAuthProvider.credential(user.email,currentPassword);
       await user.reauthenticateWithCredential(credential);
       await user.updatePassword(newPassword);
+      await sabVaultRevoke(user.uid);await sabVaultUnlock(newPassword,user.uid);
       // Firebase Auth password changed; profile flag must be managed by a secure administrator.
       // Do not require a missing Cloud Function for the normal password-change flow.
       if(cu && (cu.mustChangePassword===true || cu.mustChangePw===true)){
@@ -17670,7 +17457,9 @@ function deptClose(){
  }
  window.sabV2BuildQueries=function(extra,strictEquality){
    if(!cu||cu.accessModel!=='v2')throw Error('V2 access not configured.');
-   return buildQueries(window.sabV2ActiveGroups(),extra,strictEquality,false);
+   const approved=window.sabV2ActiveGroups();
+   const all=approved.find(g=>validSavedGroup(g)&&sabAllCaseReadGroup(g));
+   return buildQueries(all?[all]:approved,extra,strictEquality,false);
  };
  window.sabR30ValidateReadPlan=function(draft,perms){
    var active=draft.filter(function(g){return readableGroup(g,{perms:perms});});
@@ -18328,6 +18117,8 @@ if(typeof oldGoPage==='function')window.goPage=function(page){
  let authUid='',unsubscribeEvents=null,unsubscribePrefs=null,events=[],prefs={},ready=false,ownerDirectoryFlight=null,deliveryTimer=null;
  let lastQuietNotificationCheck=0,quietNotificationPending=false;
  let noticeRetryAt=0,caseSyncBusy=false,caseSyncRetryAt=0;
+ // Session and revision guards prevent an older preview from undoing a confirmed read.
+ let inboxSession=0,inboxRevision=0,inboxWriting=false;
  let processedScope='',processed=new Set();
  function queueCaseEvents(){
    if(document.hidden||window._savingCase||_currentPg==='newcase'||caseSyncBusy||!authUid||!cu||!window._ccLoaded||_fullLoadInFlight||sabR31QuotaBlocked()||Date.now()<caseSyncRetryAt)return;
@@ -18362,7 +18153,7 @@ if(typeof oldGoPage==='function')window.goPage=function(page){
          notices.forEach(e=>processed.add(e.id));
        }
        if(valid()&&changed){_ccResort();if(typeof invalidateClientIndex==='function')invalidateClientIndex();await cacheSave(cc.slice());if(valid())_rerenderCurrent();}
-       if(valid()){try{sabSessionStore.setItem(key,JSON.stringify(Array.from(processed).slice(-300)));}catch(e){}}
+       if(valid()){try{sabSessionStore.setItem(key,JSON.stringify(Array.from(processed).slice(-300)));}catch(e){}r29SavePreview();}
      }finally{caseSyncBusy=false;}
    })().catch(e=>{caseSyncRetryAt=Date.now()+60000;console.warn('Case event sync',e);});
  }
@@ -18375,12 +18166,20 @@ if(typeof oldGoPage==='function')window.goPage=function(page){
    }catch(e){return null;}
  }
  function r29SavePreview(){
-   try{sabSessionStore.setItem(r29PreviewKey(),JSON.stringify({at:Date.now(),events:events.slice(0,12),prefs:prefs}));}catch(e){}
+   const at=Date.now();
+   try{sabSessionStore.setItem(r29PreviewKey(),JSON.stringify({at,events:events.slice(0,12),prefs:prefs}));}catch(e){}
+   if(authUid===activeUser()?.uid&&sabVaultContext('notifications'))return sabVaultWrite('notifications',events.slice(0,40),{fullAt:at,prefs,processed:[...processed].slice(-300),scope:processedScope,lastCheck:lastQuietNotificationCheck,bellCheck:Number(sabSessionStore.getItem('sab_r34_bell_attempt_'+authUid)||0)});
+   return Promise.resolve(false);
  }
  const text=(v,max=180)=>String(v==null?'':v).replace(/[\x00-\x1f\x7f]/g,' ').trim().slice(0,max);
- const dt=x=>x&&typeof x.toDate==='function'?x.toDate():x&&x.seconds?new Date(x.seconds*1000):null;
- const stamp=x=>{let d=dt(x);return d&&Number.isFinite(d.getTime())?d.getTime():0;};
- const stateRef=()=>db.collection('notificationInboxes').doc(authUid);
+ const stamp=x=>{
+   if(x&&Number.isFinite(x.seconds))return x.seconds*1000+(Number(x.nanoseconds)||0)/1000000;
+   if(x&&typeof x.toMillis==='function')return x.toMillis();
+   if(x&&typeof x.toDate==='function')return x.toDate().getTime();
+   return 0;
+ };
+ const dt=x=>{const ms=stamp(x);return ms?new Date(ms):null;};
+ const stateRef=(uid=authUid)=>db.collection('notificationInboxes').doc(uid);
  const eventCol=uid=>db.collection('notificationInboxes').doc(uid).collection('events');
  const owner=()=>{try{return typeof isSuperAdmin==='function'&&isSuperAdmin();}catch(_){return false;}};
  const activeUser=()=>{try{return firebase.auth().currentUser;}catch(_){return null;}};
@@ -18530,46 +18329,96 @@ if(typeof oldGoPage==='function')window.goPage=function(page){
    return events.filter(isUnread).sort((a,b)=>stamp(b.createdAt)-stamp(a.createdAt));
  }
  function dateLabel(e){const d=dt(e.createdAt);return d?d.toLocaleString():'Sending…';}
- function itemButton(label,onClick){const b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=onClick;return b;}
+ function itemButton(label,onClick){const b=document.createElement('button');b.type='button';b.textContent=label;b.disabled=inboxWriting;b.onclick=ev=>{ev.stopPropagation();onClick();};return b;}
  function openTarget(e){
-   panel.hidden=true;bell.setAttribute('aria-expanded','false');
+   if(inboxWriting||!authUid||activeUser()?.uid!==authUid)return;
    if(e.action&&e.action.startsWith('case_')){
-     if(typeof goPage==='function')goPage('cases');
-     if(e.caseId&&typeof viewC==='function'){
-       const c=typeof cc!=='undefined'&&Array.isArray(cc)?cc.find(x=>x.id===e.caseId):null;
-       if(c)viewC(e.caseId,true);
-       else{if(typeof toast==='function')toast('ℹ️ Case is not in your loaded/authorised Cases. Use All Cases or Refresh.');}
+     const c=e.caseId&&typeof cc!=='undefined'&&Array.isArray(cc)?cc.find(x=>x.id===e.caseId):null;
+     if(!c||typeof viewC!=='function'){
+       if(typeof toast==='function')toast('ℹ️ Case is not in your loaded/authorised Cases. Use All Cases or Refresh.');
+       return; // Failed opening must not silently mark a notice as read.
      }
+     if(typeof goPage==='function')goPage('cases');
+     viewC(e.caseId,true);
    }else if(typeof goPage==='function'){
      goPage('settings');
      const id= e.manager==='depts'?'lmDpList':e.manager==='sael'?'lmSlList':'lmRegList';
      setTimeout(()=>{const el=$(id);if(el&&el.offsetParent)el.scrollIntoView({behavior:'smooth',block:'center'});},180);
+   }else return;
+   closeBell();
+   if(isUnread(e))markOne(e.id);
+ }
+ function beginInboxWrite(){
+   const uid=authUid,session=inboxSession;
+   if(!uid||activeUser()?.uid!==uid||inboxWriting)return null;
+   if(sabR31QuotaBlocked()){
+     status.textContent='Notifications not changed: Firebase cooldown active.';
+     if(panel.hidden&&typeof toast==='function')toast(status.textContent);
+     return null;
    }
+   inboxWriting=true;inboxRevision++;render();
+   status.textContent='Saving notification changes…';
+   return {uid,valid:()=>authUid===uid&&inboxSession===session&&activeUser()?.uid===uid};
+ }
+ function endInboxWrite(ctx,message,failed=false){
+   if(!ctx.valid())return;
+   inboxWriting=false;render();status.textContent=message;
+   if(failed&&panel.hidden&&typeof toast==='function')toast(message);
  }
  async function markOne(id){
-   if(!authUid)return;
-   const uid=authUid;
-   try{await eventCol(uid).doc(id).update({readAt:firebase.firestore.FieldValue.serverTimestamp()});
-     if(authUid!==uid)return;events=events.map(e=>e.id===id?{...e,readAt:true}:e);render();
-     try{sabSessionStore.removeItem(r29PreviewKey());}catch(_e){}
+   if(!events.some(e=>e.id===id&&isUnread(e)))return;
+   const ctx=beginInboxWrite();if(!ctx)return;
+   try{
+     await eventCol(ctx.uid).doc(id).update({readAt:firebase.firestore.FieldValue.serverTimestamp()});
+     if(!ctx.valid())return;
+     events=events.map(e=>e.id===id?{...e,readAt:true}:e);
+     await r29SavePreview();
+     endInboxWrite(ctx,'Notification marked as read.');
+   }catch(e){
+     if(!ctx.valid())return;
+     if(sabR25IsQuotaError(e))sabR31RecordQuota();
+     endInboxWrite(ctx,'Could not mark as read: '+(e.code||e.message),true);
    }
-   catch(e){status.textContent='Could not mark as read: '+(e.code||e.message);}
  }
  async function setPref(fields){
-   if(!authUid)return;
-   const uid=authUid;
-   try{await stateRef().set({...fields,updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});
-     if(authUid!==uid)return; // listener supplies authoritative cutoff timestamp
-     try{sabSessionStore.removeItem(r29PreviewKey());}catch(_e){}
+   const ctx=beginInboxWrite();if(!ctx)return;
+   const ref=stateRef(ctx.uid);
+   const keys=Object.keys(fields);
+   // The server timestamp is the durable cutoff for every existing event.
+   // Use the newest loaded server timestamp as a conservative local fallback,
+   // never the device clock (a fast clock would hide future notifications).
+   let newest=null;
+   for(const e of events)if(stamp(e.createdAt)>stamp(newest))newest=e.createdAt;
+   try{
+     await ref.set({...fields,updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});
+     if(!ctx.valid())return;
+     // Commit acknowledged: immediately update the UI even though no listener exists.
+     for(const key of keys)if(stamp(newest)>stamp(prefs[key]))prefs[key]=newest;
+     render();
+     // This is a RAM-cache read only. No extra server read or realtime listener.
+     try{
+       const snap=await ref.get({source:'cache'});
+       if(!ctx.valid())return;
+       if(snap.exists&&!snap.metadata?.hasPendingWrites){
+         const saved=snap.data()||{};
+         for(const key of ['readBefore','clearBefore'])if(stamp(saved[key])>stamp(prefs[key]))prefs[key]=saved[key];
+       }
+     }catch(_e){}
+     if(!ctx.valid())return;
+     await r29SavePreview();
+     endInboxWrite(ctx,keys.includes('clearBefore')?'All notifications cleared for your account.':'All notifications marked as read.');
+   }catch(e){
+     if(!ctx.valid())return;
+     if(sabR25IsQuotaError(e))sabR31RecordQuota();
+     endInboxWrite(ctx,'Could not update notifications: '+(e.code||e.message),true);
    }
-   catch(e){status.textContent='Could not update notifications: '+(e.code||e.message);}
  }
  function render(){
    const items=visibleEvents(),unread=items.filter(isUnread).length;
    badge.hidden=unread===0;badge.textContent=unread>99?'99+':String(unread);
    count.textContent=unread+' unread in loaded preview · older notifications may exist';
-   $('sabR21ReadAll').disabled=unread===0;
-   $('sabR21Clear').disabled=items.length===0;
+   $('sabR21ReadAll').disabled=inboxWriting||!authUid;
+   $('sabR21Clear').disabled=inboxWriting||!authUid;
    list.replaceChildren();
    if(!items.length){const p=document.createElement('p');p.style.cssText='text-align:center;padding:18px;color:#68829b';p.textContent='No notifications';list.appendChild(p);return;}
    items.forEach(e=>{
@@ -18587,12 +18436,13 @@ if(typeof oldGoPage==='function')window.goPage=function(page){
  function stop(){
    if(unsubscribeEvents){unsubscribeEvents();unsubscribeEvents=null;}
    if(unsubscribePrefs){unsubscribePrefs();unsubscribePrefs=null;}
-   events=[];prefs={};authUid='';ready=false;lastQuietNotificationCheck=0;ownerDirectoryFlight=null;clearTimeout(deliveryTimer);const line=$('sabR44DeliveryStatus'),alert=$('sabR44DeliveryAlert');if(line){line.hidden=true;line.textContent='';}if(alert){alert.hidden=true;alert.textContent='';}render();
+   inboxSession++;inboxRevision++;inboxWriting=false;quietNotificationPending=false;noticeRetryAt=0;
+   events=[];prefs={};processedScope='';processed=new Set();authUid='';ready=false;lastQuietNotificationCheck=0;ownerDirectoryFlight=null;clearTimeout(deliveryTimer);const line=$('sabR44DeliveryStatus'),alert=$('sabR44DeliveryAlert');if(line){line.hidden=true;line.textContent='';}if(alert){alert.hidden=true;alert.textContent='';}render();
  }
  // R23: Avoid keeping 200-notification realtime listeners alive on every open tab.
  // When the Bell is closed, fetch a small bounded preview at most every 15 min.
  async function quietNotificationCheck(force){
-   if(!authUid||!db||document.hidden||quietNotificationPending||sabR31QuotaBlocked()||Date.now()<noticeRetryAt)return;
+   if(!authUid||!db||document.hidden||quietNotificationPending||inboxWriting||sabR31QuotaBlocked()||Date.now()<noticeRetryAt)return;
    if(!force&&Date.now()-lastQuietNotificationCheck<15*60*1000)return;
    if(!force){
      const snapshot=r29CachedPreview();
@@ -18604,37 +18454,50 @@ if(typeof oldGoPage==='function')window.goPage=function(page){
      }
    }
    const attemptKey='sab_r33_notice_attempt_'+authUid;try{const last=Number(sabSessionStore.getItem(attemptKey)||0);if(Date.now()-last<15*60*1000)return;sabSessionStore.setItem(attemptKey,String(Date.now()));}catch(e){return;}quietNotificationPending=true;lastQuietNotificationCheck=Date.now();
-   const expectedUid=authUid;
+   const expectedUid=authUid,session=inboxSession,revision=inboxRevision;
+   const valid=()=>authUid===expectedUid&&activeUser()?.uid===expectedUid&&inboxSession===session&&inboxRevision===revision&&!inboxWriting;
    try{
      const [ps,snap]=await Promise.all([
        stateRef().get({source:'server'}),
        eventCol(expectedUid).orderBy('createdAt','desc').limit(12).get({source:'server'})
      ]);
-     if(authUid!==expectedUid||unsubscribeEvents)return;
+     if(!valid()||unsubscribeEvents)return;
      prefs=ps.exists?ps.data()||{}:{};
      events=snap.docs.map(d=>({id:d.id,...d.data()}));render();
      r29SavePreview();queueCaseEvents();
      status.textContent='Low-read notifications · latest 12 checked. Open Bell for latest 40.';
-   }catch(e){if(sabR25IsQuotaError(e))sabR31RecordQuota();noticeRetryAt=Date.now()+15*60*1000;status.textContent='Notification check unavailable: '+(e.code||e.message);}
-   finally{quietNotificationPending=false;}
+   }catch(e){if(valid()){if(sabR25IsQuotaError(e))sabR31RecordQuota();noticeRetryAt=Date.now()+15*60*1000;status.textContent='Notification check unavailable: '+(e.code||e.message);}}
+   finally{if(inboxSession===session)quietNotificationPending=false;}
  }
  function unsubscribeBell(){
    if(unsubscribeEvents){unsubscribeEvents();unsubscribeEvents=null;}
    if(unsubscribePrefs){unsubscribePrefs();unsubscribePrefs=null;}
  }
  async function subscribeBell(){
-   if(!authUid||!db||panel.hidden||document.hidden||sabR31QuotaBlocked()||Date.now()<noticeRetryAt||quietNotificationPending)return;
+   if(!authUid||!db||panel.hidden||document.hidden||sabR31QuotaBlocked()||Date.now()<noticeRetryAt||quietNotificationPending||inboxWriting)return;
    const expected=authUid,key='sab_r34_bell_attempt_'+authUid,now=Date.now();
    try{if(now-Number(sabSessionStore.getItem(key)||0)<5*60*1000)return;sabSessionStore.setItem(key,String(now));}catch(e){return;}
    quietNotificationPending=true;
-   try{const [ps,snap]=await Promise.all([stateRef().get({source:'server'}),eventCol(expected).orderBy('createdAt','desc').limit(40).get({source:'server'})]);if(authUid!==expected||panel.hidden)return;prefs=ps.exists?ps.data()||{}:{};events=snap.docs.map(d=>({id:d.id,...d.data()}));ready=true;render();queueCaseEvents();r29SavePreview();status.textContent='Recent notifications · checked at '+new Date().toLocaleTimeString();}catch(e){if(sabR25IsQuotaError(e))sabR31RecordQuota();noticeRetryAt=Date.now()+15*60*1000;status.textContent='Notification check unavailable: '+(e.code||e.message);}finally{quietNotificationPending=false;}
+   const session=inboxSession,revision=inboxRevision;
+   const valid=()=>authUid===expected&&activeUser()?.uid===expected&&inboxSession===session&&inboxRevision===revision&&!inboxWriting;
+   try{const [ps,snap]=await Promise.all([stateRef(expected).get({source:'server'}),eventCol(expected).orderBy('createdAt','desc').limit(40).get({source:'server'})]);if(!valid()||panel.hidden)return;prefs=ps.exists?ps.data()||{}:{};events=snap.docs.map(d=>({id:d.id,...d.data()}));ready=true;render();queueCaseEvents();r29SavePreview();status.textContent='Recent notifications · checked at '+new Date().toLocaleTimeString();}catch(e){if(valid()){if(sabR25IsQuotaError(e))sabR31RecordQuota();noticeRetryAt=Date.now()+15*60*1000;status.textContent='Notification check unavailable: '+(e.code||e.message);}}finally{if(inboxSession===session)quietNotificationPending=false;}
  }
 
  function start(uid){
    if(!uid||!db||uid===authUid)return;
    stop();authUid=uid;
    status.textContent='Low-read mode: recent notifications only.';
-   quietNotificationCheck(false); // bounded polling while bell is closed
+   const session=inboxSession,revision=inboxRevision;quietNotificationPending=true;
+   (async()=>{
+     const disk=await sabVaultRead('notifications');
+     if(authUid!==uid||inboxSession!==session||inboxRevision!==revision||activeUser()?.uid!==uid)return;
+     if(disk){
+       events=disk.rows;prefs=disk.prefs||{};lastQuietNotificationCheck=Number(disk.lastCheck)||0;
+       if(disk.scope===_ckBase()){processedScope=disk.scope;processed=new Set(Array.isArray(disk.processed)?disk.processed:[]);}
+       if(disk.bellCheck)sabSessionStore.setItem('sab_r34_bell_attempt_'+uid,String(disk.bellCheck));
+       render();status.textContent='Encrypted notification preview · changes checked periodically.';
+     }
+   })().catch(()=>{}).finally(()=>{if(authUid===uid&&inboxSession===session){quietNotificationPending=false;if(panel.hidden)quietNotificationCheck(false);else subscribeBell();}});
  }
  function closeBell(){panel.hidden=true;bell.setAttribute('aria-expanded','false');unsubscribeBell();lastQuietNotificationCheck=Date.now();}
  bell.onclick=()=>{
@@ -19488,166 +19351,49 @@ function writeGuard(tx,r){tx.update(guardRef(),{[revField]:r});}
 async function checkGuard(tx,expected,s){const d=await tx.get(guardRef());ensureSession(s);must(d.exists&&eq(revision(d.data()),expected),'Client directory changed in another session. Reopen or refresh and retry; nothing overwritten.');}
 const metaKey=()=>_ckClients()+'_r38meta';
 function loadMeta(state){if(state.r38MetaLoaded)return;state.r38MetaLoaded=true;try{const m=JSON.parse(sabSessionStore.getItem(metaKey())||'null');if(state.hasCache&&m&&typeof m.directory==='string'&&Number.isFinite(m.fullAt)){state.r38Directory=m.directory;state.r38FullAt=m.fullAt;}}catch(e){}}
-// P2: Owner-only encrypted Client snapshot; reuse P1 database, lock and cleanup.
-let sabP2WriteQueue=Promise.resolve();
-function sabP2AAD(ctx){
- return new TextEncoder().encode(JSON.stringify(['SAB-P2-CLIENTS-v1',ctx.uid,ctx.scope,ctx.epoch]));
-}
-function sabP2Disk(ctx,mode,record){
- return sabP1Locked(async()=>{
-  if(!sabP1Active(ctx))return null;
-  const d=await idbOpen();if(!d)return null;
-  try{
-   if(!sabP1Active(ctx))return null;
-   return await new Promise((resolve,reject)=>{
-    const tx=d.transaction('snapshots',mode==='get'?'readonly':'readwrite');
-    const store=tx.objectStore('snapshots'),key='sab_p2_clients_'+ctx.scope;
-    let result=null;
-    const req=mode==='get'?store.get(key):mode==='put'?store.put(record,key):store.delete(key);
-    req.onsuccess=()=>{result=req.result;};
-    tx.oncomplete=()=>resolve(mode==='get'?(result||null):true);
-    tx.onabort=tx.onerror=()=>reject(tx.error||Error('Client cache transaction failed'));
-   });
-  }finally{d.close();}
- });
-}
-// Preserve plain values and Firestore Timestamp/GeoPoint exactly. Unsupported
-// values must stay RAM-only, never silently turn into different identity data.
-function sabP2Encode(v){
- if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
- if(Array.isArray(v))return ['a',v.map(sabP2Encode)];
- if(v instanceof firebase.firestore.Timestamp)return ['t',v.seconds,v.nanoseconds];
- if(v instanceof firebase.firestore.GeoPoint)return ['g',v.latitude,v.longitude];
- if(v instanceof Date&&Number.isFinite(v.getTime()))return ['d',v.getTime()];
- if(v&&typeof v==='object'&&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null))return ['o',Object.entries(v).map(([k,x])=>[k,sabP2Encode(x)])];
- throw Error('Unsupported Client cache value');
-}
-function sabP2Decode(v){
- if(v===null||typeof v==='string'||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
- if(!Array.isArray(v))throw Error('Invalid Client cache value');
- if(v[0]==='a'&&v.length===2&&Array.isArray(v[1]))return v[1].map(sabP2Decode);
- if(v[0]==='o'&&v.length===2&&Array.isArray(v[1])){
-  const keys=new Set();return Object.fromEntries(v[1].map(p=>{
-   if(!Array.isArray(p)||p.length!==2||typeof p[0]!=='string'||keys.has(p[0]))throw Error('Invalid Client cache object');
-   keys.add(p[0]);return [p[0],sabP2Decode(p[1])];
-  }));
- }
- if(v[0]==='t'&&v.length===3&&Number.isSafeInteger(v[1])&&Number.isInteger(v[2])&&v[2]>=0&&v[2]<1000000000)return new firebase.firestore.Timestamp(v[1],v[2]);
- if(v[0]==='g'&&v.length===3&&Number.isFinite(v[1])&&Number.isFinite(v[2]))return new firebase.firestore.GeoPoint(v[1],v[2]);
- if(v[0]==='d'&&v.length===2&&Number.isSafeInteger(v[1])&&Math.abs(v[1])<=8640000000000000)return new Date(v[1]);
- throw Error('Invalid Client cache type');
-}
-function sabP2ValidRows(rows){
- return Array.isArray(rows)&&rows.every(c=>c&&typeof c.id==='string'&&c.id.length>0&&active(c))&&new Set(rows.map(c=>c.id)).size===rows.length;
-}
-function sabP2StateActive(ctx,state){
- return sabP1Active(ctx)&&_clientLoadState===state&&state.uid===ctx.uid&&state.scope===ctx.scope;
-}
-function sabP2PersistDirectory(state){
- const ctx=sabP1Context;
- if(!ctx||!sabP2StateActive(ctx,state)||!state.verified||!state.hasCache)return;
- const directory=state.r38Directory,fullAt=state.r38FullAt;
- // No revision marker => no reliable disk reuse. Do not initialise it here.
- if(typeof directory!=='string'||!directory||state.r38Guard?.directory!==directory||!Number.isSafeInteger(fullAt)||fullAt<=0||fullAt>Date.now()||!sabP2ValidRows(_clients))return;
- const tag=JSON.stringify([directory,fullAt]);
- if(state.sabP2SavedTag===tag||state.sabP2PendingTag===tag)return;
- let plain;
- try{plain=new TextEncoder().encode(JSON.stringify({v:1,directory,fullAt,rows:sabP2Encode(_clients)}));}
- catch(e){console.warn('Client snapshot not suitable for persistent cache; RAM-only fallback.');return;}
- state.sabP2PendingTag=tag;
- const job=sabP2WriteQueue.then(async()=>{
-  if(!sabP2StateActive(ctx,state))return;
-  const iv=crypto.getRandomValues(new Uint8Array(12));
-  const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:sabP2AAD(ctx)},ctx.key,plain);
-  if(!sabP2StateActive(ctx,state))return;
-  if(await sabP2Disk(ctx,'put',{iv,encrypted}))state.sabP2SavedTag=tag;
- }).catch(e=>{console.warn('Trusted Client cache write failed; RAM-only remains available.');});
- sabP2WriteQueue=job;
- sabR35CacheWrites.add(job);
- job.finally(()=>{sabR35CacheWrites.delete(job);if(state.sabP2PendingTag===tag)state.sabP2PendingTag=null;});
-}
-async function sabP2ReadDirectory(s,state,guard){
- const ctx=sabP1Context;
- if(!ctx||!sabP2StateActive(ctx,state)||state.hasCache||state.sabP2RestoreTried||!guard.directory)return null;
- state.sabP2RestoreTried=true;
- let record;
- try{record=await sabP2Disk(ctx,'get');}
- catch(e){console.warn('Trusted Client cache unavailable; use server directory.');return null;}
- ensureSession(s);
- if(!record||!sabP2StateActive(ctx,state))return null;
- // A real client query must be allowed by the current Rules before decrypting.
- await sabR64TrustedProbe(ctx,'clients');
- ensureSession(s);if(!sabP2StateActive(ctx,state))return null;
- let saved;
- try{
-  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:record.iv,additionalData:sabP2AAD(ctx)},ctx.key,record.encrypted);
-  const raw=JSON.parse(new TextDecoder().decode(plain));
-  if(raw.v!==1||typeof raw.directory!=='string'||!raw.directory||!Number.isSafeInteger(raw.fullAt)||raw.fullAt<=0||raw.fullAt>Date.now())throw Error('Invalid Client cache metadata');
-  const rows=sabP2Decode(raw.rows);
-  if(!sabP2ValidRows(rows))throw Error('Invalid Client cache rows');
-  saved={directory:raw.directory,fullAt:raw.fullAt,rows};
- }catch(e){
-  console.warn('Trusted Client cache invalid; use server directory.');
-  return null;
- }
- ensureSession(s);if(!sabP2StateActive(ctx,state)||state.hasCache)return null;
- if(saved.directory!==guard.directory||Date.now()-saved.fullAt>6*60*60*1000)return null;
- // Recheck revision after the permission probe/decryption, so the current guard
- // (including its serial) is the one passed into the existing write transaction.
- const latest=await readGuard(s);
- ensureSession(s);if(!sabP2StateActive(ctx,state)||state.hasCache)return null;
- return {guard:latest,snapshot:latest.directory===saved.directory?saved:null,ctx};
-}
 function persistDirectory(state){
  try{
   sabSessionStore.setItem(_ckClients(),JSON.stringify(_clients));
   sabSessionStore.setItem(_ckClientsTs(),String(state.cachedAt||Date.now()));
   if(typeof state.r38Directory==='string'&&state.r38FullAt)sabSessionStore.setItem(metaKey(),JSON.stringify({directory:state.r38Directory,fullAt:state.r38FullAt}));
   else sabSessionStore.removeItem(metaKey());
+  if(state.hasCache&&state.r38FullAt&&typeof state.r38Directory==='string')sabVaultWrite('clients',_clients,{fullAt:state.r38FullAt,cachedAt:state.cachedAt,directory:state.r38Directory});
  }catch(e){try{sabSessionStore.removeItem(metaKey());}catch(_){}console.warn('Client cache not persisted',e);}
- sabP2PersistDirectory(state);
 }
 function visibleRender(){if(_currentPg==='clients')renderClients();}
 // Read-only, quota-metered, single-flight directory. The first R38 view uses
 // the real server directory. Refresh never creates, updates, or deletes a client.
 async function directory({manual=false,forWrite=false,existingOnly=false}={}){
  const s=session(),state=sabR32ClientState();must(state,'Client directory not available.');loadMeta(state);
- if(state.pending){
-  try{await state.promise;}catch(e){if(!(manual||forWrite)||e?.code!=='local-read-budget')throw e;ensureSession(s);return directory({manual,forWrite,existingOnly});}
-  ensureSession(s);return directory({manual:false,forWrite,existingOnly});
- }
+ if(state.pending){await state.promise;ensureSession(s);return directory({manual:false,forWrite,existingOnly});}
  const now=Date.now();
  if(!forWrite&&!manual&&state.verified&&state.r38Guard&&now-(state.r38Checked||0)<60000)return {s,state,guard:state.r38Guard};
  if(sabR31QuotaBlocked())throw Error('Firebase read cooldown active. Existing records retained.');
  state.pending=true;state.error='';visibleRender();
  state.promise=(async()=>{
   let guard=await readGuard(s);
-  const restored=await sabP2ReadDirectory(s,state,guard);
-  ensureSession(s);must(_clientLoadState===state,'Directory scope changed.');
-  if(restored)guard=restored.guard;
-  const candidate=restored&&sabP2StateActive(restored.ctx,state)&&!state.hasCache?restored.snapshot:null;
-  const cacheState=candidate?{hasCache:true,r38Directory:candidate.directory,r38FullAt:candidate.fullAt}:state;
-  const before=cacheState.r38Directory;
+  const before=state.r38Directory;
   const sameVersion=typeof before==='string'&&before===guard.directory;
-  const age=(candidate?Date.now():now)-(cacheState.r38FullAt||0);
+  const age=now-(state.r38FullAt||0);
   // Legacy HTML writes have no revision marker, so a fresh full directory is
   // periodically required before identity writes, even with matching revision.
-  const verifiedExistingCache=existingOnly&&forWrite&&sameVersion&&!!guard.directory&&cacheState.hasCache&&cacheState.r38FullAt&&age<=6*60*60*1000;
-  const full=!cacheState.hasCache||!sameVersion||!cacheState.r38FullAt||(!verifiedExistingCache&&age>(forWrite?30*60*1000:6*60*60*1000))||(manual&&age>5*60*1000);
+  const verifiedExistingCache=existingOnly&&forWrite&&sameVersion&&!!guard.directory&&state.hasCache&&state.r38FullAt&&age<=6*60*60*1000;
+  const full=!state.hasCache||!sameVersion||!state.r38FullAt||(!verifiedExistingCache&&age>(forWrite?30*60*1000:6*60*60*1000))||(manual&&age>5*60*1000);
   if(full){
-   await sabR66ClientPreflight(Math.max(_clients.length,candidate?.rows?.length||0),forWrite||manual);
-   ensureSession(s);must(_clientLoadState===state,'Directory scope changed.');
-   const snap=await sabR33Query(db.collection('clients'),Math.max(2501,_clients.length+1001),'Client directory (read only)',sabR66ClientNeed(Math.max(_clients.length,candidate?.rows?.length||0)));
+   if(!forWrite&&!manual&&!sabVaultContext('clients'))throw Error('Encrypted client cache unavailable; automatic full directory download stopped. Use explicit Refresh when needed.');
+   const attemptKey='sab_vault_full_attempt_clients_'+_ckBase();
+   const attempted=Number(sabSessionStore.getItem(attemptKey)||0);
+   if(!forWrite&&!manual&&!state.hasCache&&attempted&&Date.now()-attempted<86400000)throw Error('Client full download already attempted in last 24 hours; no automatic repeat. Use deliberate Refresh.');
+   
+   const known=await sabVaultKnownCount('clients');ensureSession(s);
+   const minimum=Math.max(2,known+1,_clients.length+1);
+   if((sabR33ReadStatus().remaining||0)<minimum)throw Object.assign(Error('Client full download not started: insufficient local budget for previous directory size.'),{code:'local-read-budget'});
+   sabSessionStore.setItem(attemptKey,String(Date.now()));
+   const snap=await sabR33Query(db.collection('clients'),Math.max(2501,_clients.length+1001),'Client directory (read only)',minimum);
    ensureSession(s);
    const last=await readGuard(s);must(last.directory===guard.directory,'Directory changed during refresh. No writes; retry refresh once.');guard=last;
    _clients=snap.docs.map(d=>({...d.data(),id:d.id})).filter(active).sort((a,b)=>compareName(a.naam,b.naam));
    state.r38FullAt=Date.now();state.hasCache=true;invalidateClientIndex();
-  }else if(candidate){
-   ensureSession(s);must(sabP2StateActive(restored.ctx,state)&&!state.hasCache,'Trusted Client scope changed.');
-   _clients=candidate.rows.sort((a,b)=>compareName(a.naam,b.naam));
-   state.r38FullAt=candidate.fullAt;state.hasCache=true;
-   state.sabP2SavedTag=JSON.stringify([candidate.directory,candidate.fullAt]);
-   invalidateClientIndex();
   }
   ensureSession(s);must(_clientLoadState===state,'Directory scope changed.');
   state.r38Directory=guard.directory;state.r38Guard=guard;state.r38Checked=Date.now();state.verified=true;state.serverAt=Date.now();state.cachedAt=state.serverAt;state.error='';persistDirectory(state);
@@ -20090,21 +19836,7 @@ window.sabR38ClientTools=Object.freeze({searchMatch,cascadePatch,directRefs,norm
 .sab40-click-row{cursor:pointer}.sab40-click-row:hover td,.sab40-click-row:focus-visible td{background:#eaf3fc!important}.sab40-click-row:focus-visible{outline:2px solid #17558d;outline-offset:-2px}.sab40-case-table{min-width:620px}#clientCasesModal>div{width:min(1000px,96vw)!important;max-width:96vw!important}#ccmBody{overflow:auto}
 </style>
 <script id="sab-r53-session-teardown">
-(function(){
-  const previous=window.doLogout;
-  window.doLogout=function(){
-    const result=previous.apply(this,arguments);
-    sabR53ClearSession();
-    document.getElementById('lbtn').disabled=true;
-    const task=typeof sabR41SignOutPromise!=='undefined'?sabR41SignOutPromise:null;
-    const purge=sabR35PurgePending;
-    Promise.all([Promise.resolve(task),Promise.resolve(purge)])
-      .then(()=>sabP1PurgeOwned())
-      .then(()=>{if(sabR59PendingLogout())throw Error('Sign out pending');location.reload();})
-      .catch(()=>{const e=document.getElementById('lerr');if(e){e.style.display='block';e.textContent='Sign out or cache cleanup could not be confirmed. Close other SAB tabs and reload; clear site data if needed.';}document.getElementById('lbtn').disabled=true;});
-    return result;
-  };
-})();
+(function(){const previous=window.doLogout;window.doLogout=function(){const result=previous.apply(this,arguments);sabR53ClearSession();const task=typeof sabR41SignOutPromise!=='undefined'?sabR41SignOutPromise:null;Promise.resolve(task).then(()=>location.reload(),()=>{const e=document.getElementById('lerr');if(e){e.style.display='block';e.textContent='Sign out could not be confirmed. Reload to finish signing out.';}document.getElementById('lbtn').disabled=true;});return result;};})();
 </script>
 <style id="sab56-style">#pg-dash{--sab56-border:#d9e3ee;--sab56-gap:6px}#pg-dash button{font-family:inherit}#pg-dash .sab56-top{grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sab56-gap);margin-bottom:6px}#pg-dash .sab56-kpi{min-width:0;text-align:left;padding:9px 12px;border-radius:7px;min-height:69px;cursor:pointer;box-shadow:none}#pg-dash .sab56-blue{background:#edf4ff;border-top-color:#1955a2;color:#1955a2}#pg-dash .sab56-green{background:#edf8ef;border-top-color:#27833e;color:#27833e}#pg-dash .sab56-red{background:#fff0f0;border-top-color:#dc3535;color:#dc3535}#pg-dash .sab56-kpi .cl{font-weight:700;font-size:.73rem;color:inherit}#pg-dash .sab56-kpi .cn{font-size:1.75rem;line-height:1.15;color:inherit}#pg-dash .sab56-kpi small{font-size:.65rem;color:inherit}#pg-dash .sab56-resolution{display:flex;align-items:center;justify-content:center;gap:9px;min-width:0;padding:6px;font-size:.7rem;box-shadow:none;border-top-color:#d9e3ee;border-radius:7px}#sab56Donut{display:grid;place-items:center;width:62px;height:62px;flex:0 0 62px;border-radius:50%;background:#e2e8f0}#sab56Donut span{display:grid;place-items:center;width:47px;height:47px;border-radius:50%;background:white;font-size:.76rem;font-weight:800;color:#27833e}#pg-dash .sab56-resolution button,#pg-dash .sab56-panel header button,#pg-dash .sab56-stat,#pg-dash .sab56-guideline button,#pg-dash .sab56-region-name,#pg-dash .sab56-breakgrid button,#pg-dash .sab56-mini td button{border:0;background:transparent;cursor:pointer;color:inherit;padding:0;min-width:0}#pg-dash .sab56-breakdown{grid-column:1/-1;background:#fff;border:1px solid var(--sab56-border);border-radius:7px;padding:6px 10px;font-size:.69rem}#pg-dash .sab56-breakgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:3px}#pg-dash .sab56-breakgrid button{display:flex;align-items:center;gap:6px;text-align:left}#pg-dash .sab56-breakgrid strong{font-size:1.12rem;color:var(--metric)}#pg-dash .sab56-breakgrid span{font-size:.69rem;color:#475569}#pg-dash .sab56-breakgrid small{margin-left:auto;color:var(--metric);font-size:.62rem}#pg-dash .sab56-guides{grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-bottom:6px}#pg-dash .sab56-guides .card{min-width:0!important;padding:7px 8px;border-radius:6px;box-shadow:none}#pg-dash .sab56-guides .cl{font-size:.7rem;font-weight:700;margin-bottom:2px!important}#pg-dash .sab56-guides .card>div:nth-child(2){padding-top:3px!important}#pg-dash .stitle{margin:5px 0;min-height:24px}#pg-dash .stitle h2{font-size:.9rem}#pg-dash #regCards{display:grid!important;grid-template-columns:repeat(var(--region-count,1),minmax(0,1fr))!important;gap:5px!important;margin:0 0 6px!important;align-items:stretch}#pg-dash #regCards .sab56-region{display:flex;flex-direction:column;gap:3px;min-width:0!important;padding:5px!important;border:1px solid var(--sab56-border)!important;border-radius:6px!important;background:white;box-shadow:none!important}#pg-dash .sab56-region-name{font-size:clamp(.56rem,.76vw,.79rem);font-weight:800;color:#1955a2!important;white-space:normal;text-align:center;line-height:1.3;min-height:16px}#pg-dash .sab56-rmain,#pg-dash .sab56-rsub{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;text-align:center}#pg-dash .sab56-rsub{grid-template-columns:repeat(4,minmax(0,1fr))}#pg-dash .sab56-stat{display:flex;flex-direction:column;align-items:center;line-height:1.15}#pg-dash .sab56-stat strong{color:var(--metric);font-size:clamp(.75rem,1.2vw,1rem);font-weight:800}#pg-dash .sab56-rsub strong{font-size:.76rem}#pg-dash .sab56-stat small{font-size:clamp(.46rem,.58vw,.63rem);overflow-wrap:anywhere;color:#64748b}#pg-dash .sab56-ratio{height:4px;background:#dc3535;border-radius:3px;overflow:hidden}#pg-dash .sab56-ratio span{display:block;height:100%;background:#27833e}#pg-dash .sab56-guideline{display:grid;grid-template-columns:1.65fr repeat(3,minmax(0,1fr));gap:1px;align-items:center;min-height:15px;text-align:center;border-radius:3px;padding:1px 2px}#pg-dash .sab56-guideline button{font-size:clamp(.5rem,.68vw,.73rem);font-weight:700;line-height:1.15;overflow-wrap:anywhere}#pg-dash .sab56-guideline button:first-child{text-align:left;font-size:clamp(.47rem,.65vw,.69rem)}#pg-dash .sab56-guideline small{font-size:clamp(.43rem,.56vw,.58rem);color:#64748b}#pg-dash .sab56-bottom{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr) minmax(0,1.95fr);gap:6px;align-items:stretch}#pg-dash .sab56-panel{min-width:0;padding:7px;background:white;border:1px solid var(--sab56-border);border-radius:7px;box-shadow:none;margin:0;overflow:visible}#pg-dash .sab56-panel header{display:flex;gap:4px;justify-content:space-between;align-items:center;font-size:.72rem;line-height:1.2;margin-bottom:5px;color:#193657}#pg-dash .sab56-panel header button{font-size:.65rem;color:#1955a2;font-weight:700;white-space:nowrap}#pg-dash .sab56-legend{display:flex;flex-wrap:wrap;gap:4px;font-size:.54rem}#sab56MonthlyBody svg{width:100%;height:auto;max-height:105px;display:block}#sab56MonthlyNote{font-size:.59rem;color:#64748b}#pg-dash .sab56-mini{width:100%;table-layout:auto;border-collapse:collapse;min-width:0!important}#pg-dash .sab56-mini th,#pg-dash .sab56-mini td{font-size:clamp(.53rem,.67vw,.69rem);line-height:1.2;padding:4px 3px!important;white-space:normal;overflow-wrap:anywhere;border-bottom:1px solid #e8edf4;color:#334155;text-align:left;min-width:0}#pg-dash .sab56-mini th{background:#eef3f8;font-weight:700}#pg-dash .sab56-mini td button{font-weight:700}#sab56RecentPanel #dTB tr{cursor:pointer}#sab56RecentPanel #dTB td:first-child{color:#1955a2;font-weight:700}#sab56RecentPanel #dTB td:nth-child(4){font-size:.63rem}#sab56RecentPanel .badge{white-space:normal;font-size:.57rem;padding:1px 3px;line-height:1.15}#pg-dash .sab56-mini tr:last-child td{border-bottom:0}#pg-dash .sab56-panel.sab-display-hide{display:none!important}#pg-dash .sab56-notice{font-size:.7rem;color:#92530d;background:#fff5df;padding:5px;border-radius:5px;margin-bottom:4px}#sab56DeptDialog{max-width:720px;width:85vw;max-height:80vh;border:1px solid #d9e3ee;border-radius:10px;padding:16px}#sab56DeptDialog::backdrop{background:#0f172a66}#sab56DeptDialog header{display:flex;justify-content:space-between;margin-bottom:8px}#sab56DeptDialog input{width:100%;margin-bottom:8px;padding:6px}#sab56DeptDialog .sab56-dialogbody{max-height:58vh;overflow:auto}#sab56DeptDialog table{width:100%}.sab56-allfilter{display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:.78rem}.sab56-allfilter select{padding:6px 9px;max-width:360px;border:1px solid #cbd5e1;border-radius:5px}.sab56-audit{font-size:.7rem;min-width:125px;overflow-wrap:anywhere;white-space:normal}.sab56-detailmeta{font-size:.76rem;line-height:1.6}.sab56-detailmeta>div:not(.sbox-title){margin:3px 0}#pg-dash [hidden]{display:none!important}#pg-dash button:focus-visible{outline:2px solid #1955a2;outline-offset:2px}#pg-dash button:hover{filter:brightness(.96)}@media(min-width:1050px){#pg-dash .sab56-panel{min-height:130px}#pg-dash .sab56-region{min-height:150px}}@media(max-width:850px){#pg-dash .sab56-bottom{grid-template-columns:1fr}#pg-dash .sab56-top{grid-template-columns:repeat(2,minmax(0,1fr))}#pg-dash .sab56-guides{grid-template-columns:repeat(3,minmax(0,1fr))}#pg-dash #regCards{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
 #pg-dash #regCards.sab56-dense .sab56-stat small{font-size:7px;white-space:nowrap;overflow-wrap:normal}#pg-dash #regCards.sab56-dense .sab56-guideline button:first-child{font-size:8px;white-space:nowrap;overflow-wrap:normal}#pg-dash #regCards.sab56-dense .sab56-guideline{grid-template-columns:1.9fr repeat(3,minmax(0,1fr))}#pg-dash #regCards.sab56-dense .sab56-guideline small{font-size:7px}#pg-dash #regCards.sab56-dense .sab56-region{padding:4px!important}
